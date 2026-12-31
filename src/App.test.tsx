@@ -14,7 +14,7 @@ async function renderLoadedApp() {
   return result;
 }
 
-describe('كُنّاشة الفوائد — Stage 2 App Integration', () => {
+describe('كُنّاشة الفوائد — App Integration', () => {
   it('loads seeded IndexedDB data and switches across all 3 tabs', async () => {
     const user = userEvent.setup();
     await renderLoadedApp();
@@ -278,5 +278,194 @@ describe('كُنّاشة الفوائد — Stage 2 App Integration', () => {
     await user.click(screen.getByRole('button', { name: 'التبديل إلى الوضع الفاتح' }));
     expect(document.documentElement.classList.contains('dark')).toBe(false);
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('light');
+  });
+
+  it('handles SyncSheet login, cloud pull, offline creation queuing, and automatic flush when back online', async () => {
+    const user = userEvent.setup();
+    let isAuthenticated = false;
+    let isOnline = true;
+    const pushedCreates: unknown[] = [];
+
+    const cloudFawaid = [
+      {
+        id: 'f_20261231_cld99',
+        title: 'فائدة سحابية من GitHub',
+        content: 'النَّصُّ المجلوبُ مِن المستودعِ السَّحابيِّ.',
+        category: 'فقه',
+        book: 'المغني',
+        author: 'ابن قدامة',
+        tags: ['فقه'],
+        favorite: true,
+        createdAt: '2026-12-31T09:00:00.000Z',
+        updatedAt: '2026-12-31T09:00:00.000Z',
+      },
+    ];
+
+    Object.defineProperty(window.navigator, 'onLine', {
+      configurable: true,
+      get: () => isOnline,
+    });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+
+        if (url === '/api/auth/session' && method === 'GET') {
+          return new Response(JSON.stringify({ authenticated: isAuthenticated }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (url === '/api/auth/login' && method === 'POST') {
+          const parsed = JSON.parse(String(init?.body)) as { passcode?: string };
+          if (parsed.passcode !== 'secret-2026') {
+            return new Response(
+              JSON.stringify({ authenticated: false, error: 'رمز الدخول غير صحيح' }),
+              {
+                status: 401,
+                headers: { 'Content-Type': 'application/json' },
+              },
+            );
+          }
+          isAuthenticated = true;
+          return new Response(JSON.stringify({ authenticated: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (url === '/api/sync' && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              fawaid: cloudFawaid,
+              syncedAt: '2026-12-31T12:00:00.000Z',
+            }),
+            {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/json',
+                ETag: '"cloud-etag-1"',
+              },
+            },
+          );
+        }
+
+        if (url === '/api/fawaid' && method === 'POST') {
+          const body = JSON.parse(String(init?.body));
+          pushedCreates.push(body);
+          return new Response(
+            JSON.stringify({ faida: body, etag: '"cloud-etag-2"' }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          );
+        }
+
+        return new Response(JSON.stringify({ error: 'Not Found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+    try {
+      await renderLoadedApp();
+
+      // Open SyncSheet from Header sync button
+      const syncTrigger = await screen.findByRole('button', {
+        name: /المزامنة والحساب/,
+      });
+      await user.click(syncTrigger);
+
+      const syncDialog = screen.getByRole('dialog', { name: 'المزامنة والحساب' });
+      const passcodeInput = within(syncDialog).getByLabelText('رمز الدخول');
+      expect(passcodeInput).toHaveClass('text-base');
+
+      // Wrong passcode -> clear Arabic error
+      await user.type(passcodeInput, 'wrong-code');
+      await user.click(
+        within(syncDialog).getByRole('button', { name: 'تسجيل الدخول والمزامنة' }),
+      );
+      expect(await within(syncDialog).findByRole('alert')).toHaveTextContent(
+        'رمز الدخول غير صحيح',
+      );
+
+      // Correct passcode -> signs in and pulls cloud data without uploading demo mocks
+      await user.clear(passcodeInput);
+      await user.type(passcodeInput, 'secret-2026');
+      await user.click(
+        within(syncDialog).getByRole('button', { name: 'تسجيل الدخول والمزامنة' }),
+      );
+
+      expect(await within(syncDialog).findByText('متصل بمزامنة GitHub')).toBeInTheDocument();
+      expect(pushedCreates).toHaveLength(0);
+
+      await user.click(within(syncDialog).getByRole('button', { name: 'إغلاق' }));
+
+      // Cloud faida replaced starter mocks
+      const recentSection = screen.getByRole('region', { name: 'أُضيف حديثاً' });
+      expect(
+        await within(recentSection).findByText('فائدة سحابية من GitHub'),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByText('ضابِطُ الإعرابِ التقديريِّ في الأسماءِ والأفعالِ'),
+      ).not.toBeInTheDocument();
+
+      // Go offline and create a new faida -> saved locally and queued in outbox
+      isOnline = false;
+      window.dispatchEvent(new Event('offline'));
+
+      await user.click(screen.getByRole('button', { name: 'إضافة فائدة جديدة' }));
+      const addDialog = screen.getByRole('dialog', { name: 'إضافة فائدة جديدة' });
+      await user.type(
+        within(addDialog).getByLabelText(/عنوان الفائدة/),
+        'فائدة أُضيفت بلا إنترنت',
+      );
+      await user.type(
+        within(addDialog).getByLabelText(/نص الفائدة/),
+        'تُحفظ محلياً ثم تُرفع فور عودة الاتصال.',
+      );
+      await user.click(within(addDialog).getByRole('button', { name: 'حفظ الفائدة' }));
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      expect(
+        await within(screen.getByRole('region', { name: 'أُضيف حديثاً' })).findByText(
+          'فائدة أُضيفت بلا إنترنت',
+        ),
+      ).toBeInTheDocument();
+      expect(pushedCreates).toHaveLength(0);
+
+      // Header sync button reflects 1 pending item
+      await waitFor(() => {
+        expect(
+          screen.getByRole('button', { name: /تغيير واحد بانتظار الرفع/ }),
+        ).toBeInTheDocument();
+      });
+
+      // Return online -> outbox automatically flushes to POST /api/fawaid
+      isOnline = true;
+      window.dispatchEvent(new Event('online'));
+
+      await waitFor(() => {
+        expect(pushedCreates).toHaveLength(1);
+      });
+      await waitFor(() => {
+        expect(
+          screen.getByRole('button', { name: /متزامن مع السحابة/ }),
+        ).toBeInTheDocument();
+      });
+    } finally {
+      fetchSpy.mockRestore();
+      Object.defineProperty(window.navigator, 'onLine', {
+        configurable: true,
+        get: () => true,
+      });
+    }
   });
 });

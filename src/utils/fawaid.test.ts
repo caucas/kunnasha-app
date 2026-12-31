@@ -13,6 +13,7 @@ import {
   formatArabicExcerpt,
   formatBookCount,
   formatFaidaCount,
+  formatPendingChangesCount,
   toArabicDigits,
 } from './formatters';
 
@@ -32,6 +33,12 @@ describe('formatters', () => {
     expect(formatBookCount(1)).toBe('كتاب واحد');
     expect(formatBookCount(2)).toBe('كتابان');
     expect(formatBookCount(5)).toBe('٥ كتب');
+
+    expect(formatPendingChangesCount(0)).toBe('لا توجد تغييرات');
+    expect(formatPendingChangesCount(1)).toBe('تغيير واحد');
+    expect(formatPendingChangesCount(2)).toBe('تغييران');
+    expect(formatPendingChangesCount(4)).toBe('٤ تغييرات');
+    expect(formatPendingChangesCount(12)).toBe('١٢ تغييراً');
   });
 
   it('formats ISO UTC dates deterministically in Arabic', () => {
