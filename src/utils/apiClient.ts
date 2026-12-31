@@ -1,0 +1,330 @@
+import type { Faida } from '../types/faida';
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export type SessionCheckResult =
+  | { status: 'authenticated' }
+  | { status: 'unauthenticated' }
+  | { status: 'unavailable' };
+
+export type LoginResult =
+  | { ok: true }
+  | {
+      ok: false;
+      code: 'invalid_passcode' | 'unavailable' | 'server_error';
+      message: string;
+    };
+
+export type CloudSyncResult =
+  | { notModified: true; etag: string | null }
+  | { notModified: false; fawaid: Faida[]; etag: string | null; syncedAt: string };
+
+function isJsonResponse(response: Response): boolean {
+  const contentType = response.headers.get('content-type') ?? '';
+  return contentType.toLowerCase().includes('application/json');
+}
+
+async function readJsonSafely(response: Response): Promise<Record<string, unknown> | null> {
+  if (!isJsonResponse(response)) {
+    return null;
+  }
+  try {
+    const parsed = (await response.json()) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function checkSession(
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<SessionCheckResult> {
+  try {
+    const response = await fetchImpl('/api/auth/session', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    });
+
+    if (response.status === 404 || !isJsonResponse(response)) {
+      return { status: 'unavailable' };
+    }
+
+    const data = await readJsonSafely(response);
+    if (
+      !response.ok ||
+      !data ||
+      data.available === false ||
+      typeof data.authenticated !== 'boolean'
+    ) {
+      return { status: 'unavailable' };
+    }
+
+    return data.authenticated
+      ? { status: 'authenticated' }
+      : { status: 'unauthenticated' };
+  } catch {
+    return { status: 'unavailable' };
+  }
+}
+
+export async function loginWithPasscode(
+  passcode: string,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<LoginResult> {
+  try {
+    const response = await fetchImpl('/api/auth/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ passcode }),
+    });
+
+    if (response.status === 404 || response.status === 405 || !isJsonResponse(response)) {
+      return {
+        ok: false,
+        code: 'unavailable',
+        message: 'المزامنة غير متاحة حالياً — يعمل التطبيق محلياً',
+      };
+    }
+
+    const data = await readJsonSafely(response);
+
+    if (data?.available === false) {
+      return {
+        ok: false,
+        code: 'unavailable',
+        message: 'المزامنة غير متاحة حالياً — يعمل التطبيق محلياً',
+      };
+    }
+
+    if (response.status === 401) {
+      return {
+        ok: false,
+        code: 'invalid_passcode',
+        message:
+          typeof data?.error === 'string' ? data.error : 'رمز الدخول غير صحيح',
+      };
+    }
+
+    if (response.status === 503) {
+      return {
+        ok: false,
+        code: 'unavailable',
+        message: 'المزامنة غير متاحة حالياً — يعمل التطبيق محلياً',
+      };
+    }
+
+    if (response.ok && data?.authenticated === true) {
+      return { ok: true };
+    }
+
+    return {
+      ok: false,
+      code: 'server_error',
+      message:
+        typeof data?.error === 'string' ? data.error : 'تعذّر تسجيل الدخول حالياً',
+    };
+  } catch {
+    return {
+      ok: false,
+      code: 'unavailable',
+      message: 'المزامنة غير متاحة حالياً — يعمل التطبيق محلياً',
+    };
+  }
+}
+
+export async function logoutSession(
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<void> {
+  try {
+    await fetchImpl('/api/auth/session', {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    });
+  } catch {
+    // Clearing local sync state proceeds even if offline
+  }
+}
+
+export async function fetchCloudSync(
+  etag?: string | null,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<CloudSyncResult> {
+  let response: Response;
+  try {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (etag) {
+      headers['If-None-Match'] = etag;
+    }
+    response = await fetchImpl('/api/sync', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers,
+    });
+  } catch {
+    throw new ApiError(0, 'تعذّر الاتصال بالخادم — تحقق من اتصال الإنترنت');
+  }
+
+  if (response.status === 304) {
+    return {
+      notModified: true,
+      etag: response.headers.get('etag') ?? etag ?? null,
+    };
+  }
+
+  const data = await readJsonSafely(response);
+
+  if (response.status === 401) {
+    throw new ApiError(401, 'انتهت الجلسة — يرجى إعادة تسجيل الدخول');
+  }
+
+  if (!response.ok || !data || !Array.isArray(data.fawaid)) {
+    throw new ApiError(
+      response.status,
+      typeof data?.error === 'string' ? data.error : 'تعذّرت المزامنة مع السحابة',
+    );
+  }
+
+  return {
+    notModified: false,
+    fawaid: data.fawaid as Faida[],
+    etag: response.headers.get('etag'),
+    syncedAt:
+      typeof data.syncedAt === 'string' ? data.syncedAt : new Date().toISOString(),
+  };
+}
+
+export async function pushCreateFaida(
+  faida: Faida,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<{ faida: Faida; etag: string | null }> {
+  let response: Response;
+  try {
+    response = await fetchImpl('/api/fawaid', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(faida),
+    });
+  } catch {
+    throw new ApiError(0, 'تعذّر الاتصال بالخادم — ستُرفع الفائدة عند عودة الإنترنت');
+  }
+
+  const data = await readJsonSafely(response);
+
+  if (response.status === 401) {
+    throw new ApiError(401, 'انتهت الجلسة — يرجى إعادة تسجيل الدخول');
+  }
+
+  if (!response.ok || !data) {
+    throw new ApiError(
+      response.status,
+      typeof data?.error === 'string' ? data.error : 'تعذّر حفظ الفائدة في السحابة',
+    );
+  }
+
+  return {
+    faida: (data.faida as Faida | undefined) ?? faida,
+    etag:
+      typeof data.etag === 'string'
+        ? data.etag
+        : response.headers.get('etag'),
+  };
+}
+
+export async function pushUpdateFaida(
+  faida: Faida,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<{ faida: Faida; etag: string | null }> {
+  let response: Response;
+  try {
+    response = await fetchImpl('/api/fawaid', {
+      method: 'PATCH',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(faida),
+    });
+  } catch {
+    throw new ApiError(0, 'تعذّر الاتصال بالخادم — ستُرفع التعديلات عند عودة الإنترنت');
+  }
+
+  const data = await readJsonSafely(response);
+
+  if (response.status === 401) {
+    throw new ApiError(401, 'انتهت الجلسة — يرجى إعادة تسجيل الدخول');
+  }
+
+  if (!response.ok || !data) {
+    throw new ApiError(
+      response.status,
+      typeof data?.error === 'string' ? data.error : 'تعذّر تحديث الفائدة في السحابة',
+    );
+  }
+
+  return {
+    faida: (data.faida as Faida | undefined) ?? faida,
+    etag:
+      typeof data.etag === 'string'
+        ? data.etag
+        : response.headers.get('etag'),
+  };
+}
+
+export async function pushDeleteFaida(
+  id: string,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<{ deletedId: string; etag: string | null }> {
+  let response: Response;
+  try {
+    response = await fetchImpl(`/api/fawaid?id=${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    });
+  } catch {
+    throw new ApiError(0, 'تعذّر الاتصال بالخادم — سيُحذف السجل عند عودة الإنترنت');
+  }
+
+  const data = await readJsonSafely(response);
+
+  if (response.status === 401) {
+    throw new ApiError(401, 'انتهت الجلسة — يرجى إعادة تسجيل الدخول');
+  }
+
+  if (!response.ok || !data) {
+    throw new ApiError(
+      response.status,
+      typeof data?.error === 'string' ? data.error : 'تعذّر حذف الفائدة من السحابة',
+    );
+  }
+
+  return {
+    deletedId: typeof data.deletedId === 'string' ? data.deletedId : id,
+    etag:
+      typeof data.etag === 'string'
+        ? data.etag
+        : response.headers.get('etag'),
+  };
+}

@@ -2,11 +2,13 @@ import { useCallback, useMemo, useState } from 'react';
 import type { CreateFaidaInput } from './db/database';
 import type { Faida } from './types/faida';
 import { useFawaid } from './hooks/useFawaid';
+import { useSync } from './hooks/useSync';
 import { useTheme } from './hooks/useTheme';
 import { Header } from './components/Header';
 import { BottomNav, type NavTab } from './components/BottomNav';
 import { FaidaDetailSheet } from './components/FaidaDetailSheet';
 import { AddFaidaSheet } from './components/AddFaidaSheet';
+import { SyncSheet } from './components/SyncSheet';
 import { HomeScreen } from './screens/HomeScreen';
 import { LibraryScreen } from './screens/LibraryScreen';
 import { BooksScreen } from './screens/BooksScreen';
@@ -32,12 +34,15 @@ export function App({ referenceDate }: AppProps) {
     removeFaida,
     toggleFaidaFavorite,
   } = useFawaid();
+  const sync = useSync();
+  const { queueOperation } = sync;
 
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [selectedFaidaState, setSelectedFaidaState] =
     useState<SelectedFaidaState | null>(null);
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [editingFaida, setEditingFaida] = useState<Faida | null>(null);
+  const [isSyncOpen, setIsSyncOpen] = useState(false);
   const [selectedLibraryTag, setSelectedLibraryTag] = useState<string | null>(null);
 
   const selectedFaida = useMemo(() => {
@@ -79,27 +84,31 @@ export function App({ referenceDate }: AppProps) {
   const handleSaveFaida = useCallback(
     async (input: CreateFaidaInput, editingId?: string) => {
       if (editingId) {
-        await editFaida(editingId, input);
+        const updated = await editFaida(editingId, input);
+        await queueOperation('update', updated.id, updated);
       } else {
-        await addFaida(input);
+        const created = await addFaida(input);
+        await queueOperation('create', created.id, created);
       }
     },
-    [addFaida, editFaida],
+    [addFaida, editFaida, queueOperation],
   );
 
   const handleToggleFavorite = useCallback(
     async (id: string) => {
-      await toggleFaidaFavorite(id);
+      const updated = await toggleFaidaFavorite(id);
+      await queueOperation('update', updated.id, updated);
     },
-    [toggleFaidaFavorite],
+    [queueOperation, toggleFaidaFavorite],
   );
 
   const handleDeleteFaida = useCallback(
     async (id: string) => {
       await removeFaida(id);
       setSelectedFaidaState(null);
+      await queueOperation('delete', id);
     },
-    [removeFaida],
+    [queueOperation, removeFaida],
   );
 
   const handleSelectTagFromDetail = useCallback(
@@ -113,7 +122,13 @@ export function App({ referenceDate }: AppProps) {
 
   return (
     <div className="min-h-dvh bg-paper text-ink">
-      <Header isDark={isDark} onToggleTheme={toggleTheme} />
+      <Header
+        isDark={isDark}
+        onToggleTheme={toggleTheme}
+        syncVisualState={sync.visualState}
+        pendingCount={sync.pendingCount}
+        onOpenSync={() => setIsSyncOpen(true)}
+      />
 
       <main className="mx-auto max-w-lg px-4 pt-5 pb-safe-nav">
         {error && (
@@ -173,7 +188,7 @@ export function App({ referenceDate }: AppProps) {
       <FaidaDetailSheet
         faida={selectedFaida}
         highlightQuery={selectedFaidaState?.highlightQuery}
-        suspendEscape={isAddOpen}
+        suspendEscape={isAddOpen || isSyncOpen}
         onClose={() => setSelectedFaidaState(null)}
         onEdit={handleOpenEdit}
         onToggleFavorite={handleToggleFavorite}
@@ -187,6 +202,22 @@ export function App({ referenceDate }: AppProps) {
         suggestions={suggestions}
         onSave={handleSaveFaida}
         onClose={handleCloseAddSheet}
+      />
+
+      <SyncSheet
+        isOpen={isSyncOpen}
+        mode={sync.mode}
+        isSyncing={sync.isSyncing}
+        isOnline={sync.isOnline}
+        pendingCount={sync.pendingCount}
+        lastSyncedAt={sync.lastSyncedAt}
+        syncError={sync.syncError}
+        customLocalNotes={sync.customLocalNotes}
+        onLogin={sync.login}
+        onLogout={sync.logout}
+        onSyncNow={sync.syncNow}
+        onUploadLocalNotes={sync.uploadLocalNotes}
+        onClose={() => setIsSyncOpen(false)}
       />
     </div>
   );

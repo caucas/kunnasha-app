@@ -5,9 +5,12 @@ import {
   KunnashaDB,
   createFaida,
   deleteFaida,
+  enqueueOutboxOperation,
   generateFaidaId,
   getAllFawaid,
+  getOutboxItems,
   normalizeTags,
+  reconcileCloudFawaid,
   toggleFavorite,
   updateFaida,
 } from './database';
@@ -134,5 +137,98 @@ describe('database — KunnashaDB with fake-indexeddb', () => {
     await expect(
       createFaida({ title: 'عنوان', content: '   ', category: 'نحو' }, testDb),
     ).rejects.toThrow('يرجى إدخال نص الفائدة');
+  });
+
+  it('coalesces outbox operations (create+update, create+delete, update+update, update+delete)', async () => {
+    const testDb = createIsolatedDb();
+    window.localStorage.setItem(SEED_STORAGE_KEY, '1');
+
+    const created = await createFaida(
+      { title: 'عنوان أول', content: 'نص أول', category: 'نحو' },
+      testDb,
+    );
+
+    // create + update -> remains create with latest payload
+    await enqueueOutboxOperation('create', created.id, created, testDb);
+    const updated1 = await updateFaida(created.id, { title: 'عنوان محدّث' }, testDb);
+    await enqueueOutboxOperation('update', created.id, updated1, testDb);
+
+    let queue = await getOutboxItems(testDb);
+    expect(queue).toHaveLength(1);
+    expect(queue[0]?.op).toBe('create');
+    expect(queue[0]?.payload?.title).toBe('عنوان محدّث');
+
+    // create + delete -> removed from outbox completely
+    await enqueueOutboxOperation('delete', created.id, undefined, testDb);
+    queue = await getOutboxItems(testDb);
+    expect(queue).toEqual([]);
+
+    // update + update -> single update with latest payload
+    const syncedItem = await createFaida(
+      { title: 'سجل متزامن', content: 'نص', category: 'فقه' },
+      testDb,
+    );
+    const editA = await updateFaida(syncedItem.id, { title: 'تعديل ١' }, testDb);
+    await enqueueOutboxOperation('update', syncedItem.id, editA, testDb);
+    const editB = await updateFaida(syncedItem.id, { title: 'تعديل ٢' }, testDb);
+    await enqueueOutboxOperation('update', syncedItem.id, editB, testDb);
+
+    queue = await getOutboxItems(testDb);
+    expect(queue).toHaveLength(1);
+    expect(queue[0]?.op).toBe('update');
+    expect(queue[0]?.payload?.title).toBe('تعديل ٢');
+
+    // update + delete -> single delete without payload
+    await enqueueOutboxOperation('delete', syncedItem.id, undefined, testDb);
+    queue = await getOutboxItems(testDb);
+    expect(queue).toHaveLength(1);
+    expect(queue[0]?.op).toBe('delete');
+    expect(queue[0]?.payload).toBeUndefined();
+  });
+
+  it('reconciles cloud sync without clobbering outbox items and clears demo mocks on empty cloud', async () => {
+    const testDb = createIsolatedDb();
+
+    // Seed demo mocks first
+    const seeded = await getAllFawaid(testDb);
+    expect(seeded).toHaveLength(MOCK_FAWAID.length);
+
+    // User creates one real custom local note before logging in
+    const customLocal = await createFaida(
+      { title: 'فائدتي الخاصة', content: 'نص خاص بالمستخدم', category: 'لغة' },
+      testDb,
+    );
+
+    // Connecting to an empty cloud repo removes starter mocks and preserves custom local notes
+    const emptyCloudRes = await reconcileCloudFawaid([], testDb);
+    expect(emptyCloudRes.customLocalNotes.map((item) => item.id)).toEqual([
+      customLocal.id,
+    ]);
+    const remainingLocal = await getAllFawaid(testDb);
+    expect(remainingLocal.map((item) => item.id)).toEqual([customLocal.id]);
+
+    // Queue an offline create while pulling cloud data -> pending outbox item is preserved
+    const offlineNew = await createFaida(
+      { title: 'فائدة بدون اتصال', content: 'محتوى محلي', category: 'عقيدة' },
+      testDb,
+    );
+    await enqueueOutboxOperation('create', offlineNew.id, offlineNew, testDb);
+
+    const cloudNote = {
+      id: 'f_20261231_cld01',
+      title: 'فائدة من السحابة',
+      content: 'نص سحابي محفوظ.',
+      category: 'حديث' as const,
+      tags: ['سحابة'],
+      favorite: false,
+      createdAt: '2026-12-31T10:00:00.000Z',
+      updatedAt: '2026-12-31T10:00:00.000Z',
+    };
+
+    await reconcileCloudFawaid([cloudNote], testDb);
+    const merged = await getAllFawaid(testDb);
+    const mergedIds = merged.map((item) => item.id);
+    expect(mergedIds).toContain(cloudNote.id);
+    expect(mergedIds).toContain(offlineNew.id);
   });
 });
