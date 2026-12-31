@@ -1,4 +1,4 @@
-import type { Faida } from '../types/faida';
+import type { Category, Faida } from '../types/faida';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -27,6 +27,50 @@ export type LoginResult =
 export type CloudSyncResult =
   | { notModified: true; etag: string | null }
   | { notModified: false; fawaid: Faida[]; etag: string | null; syncedAt: string };
+
+export interface ExtractSourceHint {
+  book?: string;
+  author?: string;
+  sourceRef?: string;
+}
+
+export type ExtractRequestPayload =
+  | {
+      mode: 'image';
+      imageBase64: string;
+      mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+      sourceHint?: ExtractSourceHint;
+    }
+  | {
+      mode: 'text';
+      text: string;
+      sourceHint?: ExtractSourceHint;
+    };
+
+export interface ExtractedFaidaDraft {
+  title: string;
+  content: string;
+  category: Category;
+  book?: string;
+  author?: string;
+  sourceRef?: string;
+  tags: string[];
+  comment?: string;
+}
+
+export type ExtractFawaidResult =
+  | { ok: true; drafts: ExtractedFaidaDraft[]; warning?: string }
+  | {
+      ok: false;
+      code:
+        | 'unauthorized'
+        | 'payload_too_large'
+        | 'rate_limited'
+        | 'unavailable'
+        | 'offline'
+        | 'server_error';
+      message: string;
+    };
 
 function isJsonResponse(response: Response): boolean {
   const contentType = response.headers.get('content-type') ?? '';
@@ -345,5 +389,118 @@ export async function pushDeleteFaida(
       typeof data.etag === 'string'
         ? data.etag
         : response.headers.get('etag'),
+  };
+}
+
+export async function extractFawaidWithAI(
+  payload: ExtractRequestPayload,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<ExtractFawaidResult> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      ok: false,
+      code: 'offline',
+      message: 'لا يوجد اتصال بالإنترنت — يتطلب الاستخراج بالذكاء الاصطناعي اتصالاً بالشبكة',
+    };
+  }
+
+  let response: Response;
+  try {
+    response = await fetchImpl('/api/extract', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    return {
+      ok: false,
+      code: 'offline',
+      message: 'تعذّر الاتصال بالخادم — تحقق من اتصال الإنترنت',
+    };
+  }
+
+  if (response.status === 404 || response.status === 405 || !isJsonResponse(response)) {
+    return {
+      ok: false,
+      code: 'unavailable',
+      message: 'خدمة الاستخراج بالذكاء الاصطناعي غير متاحة حالياً',
+    };
+  }
+
+  const data = await readJsonSafely(response);
+
+  if (data?.available === false) {
+    return {
+      ok: false,
+      code: 'unavailable',
+      message: 'خدمة الاستخراج بالذكاء الاصطناعي غير متاحة حالياً — يعمل التطبيق محلياً',
+    };
+  }
+
+  if (response.status === 401) {
+    return {
+      ok: false,
+      code: 'unauthorized',
+      message:
+        typeof data?.error === 'string'
+          ? data.error
+          : 'انتهت الجلسة — يرجى تسجيل الدخول من «المزامنة والحساب»',
+    };
+  }
+
+  if (response.status === 413) {
+    return {
+      ok: false,
+      code: 'payload_too_large',
+      message:
+        typeof data?.error === 'string'
+          ? data.error
+          : 'حجم الصورة أو النص يتجاوز الحد المسموح',
+    };
+  }
+
+  if (response.status === 429) {
+    return {
+      ok: false,
+      code: 'rate_limited',
+      message:
+        typeof data?.error === 'string'
+          ? data.error
+          : 'تم تجاوز حد طلبات الذكاء الاصطناعي حالياً — يرجى المحاولة بعد قليل',
+    };
+  }
+
+  if (response.status === 503) {
+    return {
+      ok: false,
+      code: 'unavailable',
+      message:
+        typeof data?.error === 'string'
+          ? data.error
+          : 'خدمة الاستخراج بالذكاء الاصطناعي غير مفعّلة على الخادم',
+    };
+  }
+
+  if (!response.ok || !data || !Array.isArray(data.drafts)) {
+    return {
+      ok: false,
+      code: 'server_error',
+      message:
+        typeof data?.error === 'string'
+          ? data.error
+          : 'تعذّر تحليل المحتوى عبر خدمة الذكاء الاصطناعي — يرجى المحاولة مجدداً',
+    };
+  }
+
+  return {
+    ok: true,
+    drafts: data.drafts as ExtractedFaidaDraft[],
+    ...(typeof data.warning === 'string' && data.warning.trim()
+      ? { warning: data.warning.trim() }
+      : {}),
   };
 }

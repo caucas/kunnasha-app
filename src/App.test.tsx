@@ -48,14 +48,18 @@ describe('كُنّاشة الفوائد — App Integration', () => {
     await user.click(screen.getByRole('button', { name: 'إضافة فائدة جديدة' }));
     const dialog = screen.getByRole('dialog');
 
-    // AI stub tab remains cleanly accessible
+    // AI tab opens with photo/text sub-modes and switches cleanly back to Manual
     const aiTab = within(dialog).getByRole('tab', { name: 'بالذكاء الاصطناعي' });
     const manualTab = within(dialog).getByRole('tab', { name: 'يدوياً' });
     expect(manualTab).toHaveAttribute('aria-selected', 'true');
     await user.click(aiTab);
     expect(aiTab).toHaveAttribute('aria-selected', 'true');
-    await user.click(within(dialog).getByRole('button', { name: 'استخراج بالذكاء الاصطناعي' }));
-    expect(within(dialog).getByRole('status')).toHaveTextContent('قريباً');
+    expect(
+      within(dialog).getByRole('button', { name: 'صورة صفحة' }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole('button', { name: 'نص أو ملخص' }),
+    ).toBeInTheDocument();
     await user.click(manualTab);
 
     // Attempt empty submit -> Arabic validation messages
@@ -466,6 +470,325 @@ describe('كُنّاشة الفوائد — App Integration', () => {
         configurable: true,
         get: () => true,
       });
+    }
+  });
+
+  it('shows sign-in guidance on AI tab when unauthenticated and opens SyncSheet cleanly', async () => {
+    const user = userEvent.setup();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input) => {
+        if (String(input) === '/api/auth/session') {
+          return new Response(JSON.stringify({ authenticated: false }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ error: 'Not Found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+    try {
+      await renderLoadedApp();
+
+      await user.click(screen.getByRole('button', { name: 'إضافة فائدة جديدة' }));
+      const addDialog = screen.getByRole('dialog', { name: 'إضافة فائدة جديدة' });
+      await user.click(within(addDialog).getByRole('tab', { name: 'بالذكاء الاصطناعي' }));
+
+      expect(
+        within(addDialog).getByText(
+          /يلزم تسجيل الدخول عبر «المزامنة والحساب» لاستخدام الاستخراج بالذكاء الاصطناعي/,
+        ),
+      ).toBeInTheDocument();
+
+      await user.click(
+        within(addDialog).getByRole('button', { name: 'فتح المزامنة والحساب' }),
+      );
+      expect(
+        screen.getByRole('dialog', { name: 'المزامنة والحساب' }),
+      ).toBeInTheDocument();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('extracts 1 draft from text via AI, lets user edit in review form, saves to IndexedDB and syncs to cloud', async () => {
+    const user = userEvent.setup();
+    const pushedCreates: Array<Record<string, unknown>> = [];
+    const extractBodies: Array<Record<string, unknown>> = [];
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+
+        if (url === '/api/auth/session' && method === 'GET') {
+          return new Response(JSON.stringify({ authenticated: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (url === '/api/sync' && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              fawaid: [
+                {
+                  id: 'f_20261231_base1',
+                  title: 'فائدة سحابية أصلية',
+                  content: 'نص محفوظ مسبقاً.',
+                  category: 'نحو',
+                  tags: ['نحو'],
+                  favorite: false,
+                  createdAt: '2026-12-30T08:00:00.000Z',
+                  updatedAt: '2026-12-30T08:00:00.000Z',
+                },
+              ],
+              syncedAt: '2026-12-31T09:00:00.000Z',
+            }),
+            {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/json',
+                ETag: '"etag-init-1"',
+              },
+            },
+          );
+        }
+
+        if (url === '/api/extract' && method === 'POST') {
+          const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          extractBodies.push(parsed);
+          return new Response(
+            JSON.stringify({
+              drafts: [
+                {
+                  title: 'ضابِطُ البَدَلِ في النَّحوِ',
+                  content: 'البَدَلُ التَّابعُ المقصودُ بالحكمِ بلا واسطةٍ.',
+                  category: 'نحو',
+                  book: 'متممة الآجرومية',
+                  author: 'شمس الدين الحطّاب',
+                  tags: ['النحو', 'التوابع'],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url === '/api/fawaid' && method === 'POST') {
+          const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          pushedCreates.push(parsed);
+          return new Response(
+            JSON.stringify({ faida: parsed, etag: '"etag-after-ai-1"' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        return new Response(JSON.stringify({ error: 'Not Found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+    try {
+      await renderLoadedApp();
+      await within(screen.getByRole('region', { name: 'أُضيف حديثاً' })).findByText(
+        'فائدة سحابية أصلية',
+      );
+
+      await user.click(screen.getByRole('button', { name: 'إضافة فائدة جديدة' }));
+      const dialog = screen.getByRole('dialog', { name: 'إضافة فائدة جديدة' });
+
+      await user.click(within(dialog).getByRole('tab', { name: 'بالذكاء الاصطناعي' }));
+      await user.click(within(dialog).getByRole('button', { name: 'نص أو ملخص' }));
+
+      const textArea = within(dialog).getByLabelText('النص أو الملخص');
+      expect(textArea).toHaveClass('text-base');
+      await user.type(textArea, 'البدل التابع المقصود بالحكم بلا واسطة.');
+
+      await user.click(within(dialog).getByRole('button', { name: 'استخراج الفوائد' }));
+
+      expect(
+        await within(dialog).findByText('تم الاستخراج — راجع البيانات قبل الحفظ'),
+      ).toBeInTheDocument();
+      expect(extractBodies[0]?.mode).toBe('text');
+
+      const titleField = within(dialog).getByLabelText(/عنوان الفائدة/);
+      expect(titleField).toHaveValue('ضابِطُ البَدَلِ في النَّحوِ');
+      await user.clear(titleField);
+      await user.type(titleField, 'ضابِطُ البَدَلِ (مُراجَع)');
+
+      await user.click(within(dialog).getByRole('button', { name: 'حفظ الفائدة' }));
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      const recentSection = screen.getByRole('region', { name: 'أُضيف حديثاً' });
+      expect(
+        await within(recentSection).findByText('ضابِطُ البَدَلِ (مُراجَع)'),
+      ).toBeInTheDocument();
+
+      await waitFor(() => {
+        expect(pushedCreates).toHaveLength(1);
+      });
+      expect(pushedCreates[0]?.title).toBe('ضابِطُ البَدَلِ (مُراجَع)');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('extracts 2 drafts via AI, unchecks one, and saves only the selected draft to IndexedDB and outbox', async () => {
+    const user = userEvent.setup();
+    const pushedCreates: Array<Record<string, unknown>> = [];
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+
+        if (url === '/api/auth/session' && method === 'GET') {
+          return new Response(JSON.stringify({ authenticated: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (url === '/api/sync' && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              fawaid: [
+                {
+                  id: 'f_20261231_base2',
+                  title: 'فائدة أولية',
+                  content: 'نص أولي.',
+                  category: 'فقه',
+                  tags: ['فقه'],
+                  favorite: false,
+                  createdAt: '2026-12-30T08:00:00.000Z',
+                  updatedAt: '2026-12-30T08:00:00.000Z',
+                },
+              ],
+              syncedAt: '2026-12-31T09:00:00.000Z',
+            }),
+            {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/json',
+                ETag: '"etag-init-2"',
+              },
+            },
+          );
+        }
+
+        if (url === '/api/extract' && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              drafts: [
+                {
+                  title: 'الفائدة الأولى المختارة',
+                  content: 'نَصُّ الفائدةِ الأولى المَشكولِ.',
+                  category: 'فقه',
+                  book: 'زاد المستقنع',
+                  tags: ['فقه'],
+                },
+                {
+                  title: 'الفائدة الثانية المستبعدة',
+                  content: 'نَصُّ الفائدةِ الثَّانيةِ.',
+                  category: 'لغة',
+                  tags: ['لغة'],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url === '/api/fawaid' && method === 'POST') {
+          const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          pushedCreates.push(parsed);
+          return new Response(
+            JSON.stringify({ faida: parsed, etag: '"etag-after-multi"' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        return new Response(JSON.stringify({ error: 'Not Found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+    try {
+      await renderLoadedApp();
+      await within(screen.getByRole('region', { name: 'أُضيف حديثاً' })).findByText(
+        'فائدة أولية',
+      );
+
+      await user.click(screen.getByRole('button', { name: 'إضافة فائدة جديدة' }));
+      const dialog = screen.getByRole('dialog', { name: 'إضافة فائدة جديدة' });
+
+      await user.click(within(dialog).getByRole('tab', { name: 'بالذكاء الاصطناعي' }));
+      await user.click(within(dialog).getByRole('button', { name: 'نص أو ملخص' }));
+      await user.type(
+        within(dialog).getByLabelText('النص أو الملخص'),
+        'ملخص فيه فائدتان مستقلتان.',
+      );
+
+      // Expand optional source hint section and verify input sizing
+      await user.click(
+        within(dialog).getByRole('button', { name: /بيانات المصدر/ }),
+      );
+      const hintBook = within(dialog).getByLabelText('الكتاب');
+      expect(hintBook).toHaveClass('text-base');
+      await user.type(hintBook, 'زاد المستقنع');
+
+      await user.click(within(dialog).getByRole('button', { name: 'استخراج الفوائد' }));
+
+      expect(
+        await within(dialog).findByText('الفائدة الأولى المختارة'),
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).getByText('الفائدة الثانية المستبعدة'),
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).getByRole('button', { name: 'حفظ المحدد (٢)' }),
+      ).toBeInTheDocument();
+
+      // Uncheck the second draft
+      await user.click(
+        within(dialog).getByRole('checkbox', {
+          name: 'تحديد الفائدة: الفائدة الثانية المستبعدة',
+        }),
+      );
+      const saveSelectedBtn = within(dialog).getByRole('button', {
+        name: 'حفظ المحدد (١)',
+      });
+      await user.click(saveSelectedBtn);
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      const recentSection = screen.getByRole('region', { name: 'أُضيف حديثاً' });
+      expect(
+        await within(recentSection).findByText('الفائدة الأولى المختارة'),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByText('الفائدة الثانية المستبعدة'),
+      ).not.toBeInTheDocument();
+
+      await waitFor(() => {
+        expect(pushedCreates).toHaveLength(1);
+      });
+      expect(pushedCreates[0]?.title).toBe('الفائدة الأولى المختارة');
+    } finally {
+      fetchSpy.mockRestore();
     }
   });
 });

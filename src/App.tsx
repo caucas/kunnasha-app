@@ -94,6 +94,16 @@ export function App({ referenceDate }: AppProps) {
     [addFaida, editFaida, queueOperation],
   );
 
+  const handleSaveManyFawaid = useCallback(
+    async (inputs: CreateFaidaInput[]) => {
+      for (const input of inputs) {
+        const created = await addFaida(input);
+        await queueOperation('create', created.id, created);
+      }
+    },
+    [addFaida, queueOperation],
+  );
+
   const handleToggleFavorite = useCallback(
     async (id: string) => {
       const updated = await toggleFaidaFavorite(id);
@@ -200,7 +210,11 @@ export function App({ referenceDate }: AppProps) {
         isOpen={isAddOpen}
         editingFaida={editingFaida}
         suggestions={suggestions}
+        syncMode={sync.mode}
+        suspendEscape={isSyncOpen}
+        onOpenSync={() => setIsSyncOpen(true)}
         onSave={handleSaveFaida}
+        onSaveMany={handleSaveManyFawaid}
         onClose={handleCloseAddSheet}
       />
 

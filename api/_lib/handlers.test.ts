@@ -1,11 +1,28 @@
 // @vitest-environment node
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const generateContentMock = vi.fn();
+
+vi.mock('@google/genai', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@google/genai')>();
+  return {
+    ...actual,
+    GoogleGenAI: class MockGoogleGenAI {
+      models = {
+        generateContent: generateContentMock,
+      };
+    },
+  };
+});
+
 import loginHandler, { FAILED_LOGIN_DELAY_MS } from '../auth/login.js';
 import sessionHandler from '../auth/session.js';
+import extractHandler from '../extract.js';
 import fawaidHandler from '../fawaid.js';
 import syncHandler from '../sync.js';
 import { createSessionToken, SESSION_COOKIE_NAME } from './auth.js';
+import { MAX_IMAGE_BASE64_BYTES } from './extract.js';
 import { MAX_FAIDA_PAYLOAD_BYTES, type Faida } from './faida.js';
 
 const TEST_PASSCODE = 'kunnasha-pass-2026';
@@ -88,11 +105,14 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
 const originalEnv = { ...process.env };
 
 beforeEach(() => {
+  generateContentMock.mockReset();
   process.env.APP_PASSCODE = TEST_PASSCODE;
   process.env.SESSION_SECRET = TEST_SECRET;
   process.env.GITHUB_TOKEN = 'ghp_test_token';
   process.env.GITHUB_DATA_REPO = 'caucas/kunnasha-data';
   process.env.GITHUB_DATA_BRANCH = 'main';
+  process.env.GEMINI_API_KEY = 'test-gemini-api-key';
+  process.env.GEMINI_MODEL = 'gemini-2.5-flash';
 });
 
 afterEach(() => {
@@ -104,6 +124,8 @@ afterEach(() => {
     'GITHUB_TOKEN',
     'GITHUB_DATA_REPO',
     'GITHUB_DATA_BRANCH',
+    'GEMINI_API_KEY',
+    'GEMINI_MODEL',
     'VERCEL',
   ]) {
     if (originalEnv[key] === undefined) {
@@ -415,6 +437,123 @@ describe('API route handlers (/api/*)', () => {
       expect(
         fetchSpy.mock.calls.some((call) => String(call[0]).endsWith('/git/trees')),
       ).toBe(false);
+    });
+  });
+
+  describe('POST /api/extract', () => {
+    it('enforces POST method (405), auth cookie (401), and GEMINI_API_KEY presence (503)', async () => {
+      const methodRes = createMockRes();
+      await extractHandler(createMockReq({ method: 'GET' }), methodRes.res);
+      expect(methodRes.getStatus()).toBe(405);
+      expect(methodRes.getHeaders()['allow']).toBe('POST');
+      expect(methodRes.getHeaders()['cache-control']).toBe('no-store');
+
+      const unauthRes = createMockRes();
+      await extractHandler(
+        createMockReq({ method: 'POST', body: { mode: 'text', text: 'فائدة' } }),
+        unauthRes.res,
+      );
+      expect(unauthRes.getStatus()).toBe(401);
+
+      delete process.env.GEMINI_API_KEY;
+      const missingKeyRes = createMockRes();
+      await extractHandler(
+        createMockReq({
+          method: 'POST',
+          headers: createAuthHeaders(),
+          body: { mode: 'text', text: 'فائدة' },
+        }),
+        missingKeyRes.res,
+      );
+      expect(missingKeyRes.getStatus()).toBe(503);
+    });
+
+    it('rejects unsupported MIME types with 400 and > 4 MB base64 images with 413', async () => {
+      const badMimeRes = createMockRes();
+      await extractHandler(
+        createMockReq({
+          method: 'POST',
+          headers: createAuthHeaders(),
+          body: {
+            mode: 'image',
+            mimeType: 'application/pdf',
+            imageBase64: 'QUJDRA==',
+          },
+        }),
+        badMimeRes.res,
+      );
+      expect(badMimeRes.getStatus()).toBe(400);
+
+      const oversizedRes = createMockRes();
+      await extractHandler(
+        createMockReq({
+          method: 'POST',
+          headers: createAuthHeaders(),
+          body: {
+            mode: 'image',
+            mimeType: 'image/jpeg',
+            imageBase64: 'A'.repeat(MAX_IMAGE_BASE64_BYTES + 4),
+          },
+        }),
+        oversizedRes.res,
+      );
+      expect(oversizedRes.getStatus()).toBe(413);
+    });
+
+    it('returns sanitized drafts on 200 and maps upstream 429 rate limits cleanly', async () => {
+      generateContentMock.mockResolvedValueOnce({
+        text: JSON.stringify({
+          drafts: [
+            {
+              title: 'ضابِطُ المَقصورِ',
+              content: 'تُقدَّرُ الحركاتُ الثَّلاثُ على الاسمِ المقصورِ للتَّعذُّرِ.',
+              category: 'نحو',
+              tags: ['#نحو', 'المقصور'],
+            },
+          ],
+        }),
+      });
+
+      const okRes = createMockRes();
+      await extractHandler(
+        createMockReq({
+          method: 'POST',
+          headers: createAuthHeaders(),
+          body: {
+            mode: 'text',
+            text: 'تقدر الحركات الثلاث على المقصور للتعذر.',
+            sourceHint: { book: 'متممة الآجرومية' },
+          },
+        }),
+        okRes.res,
+      );
+
+      expect(okRes.getStatus()).toBe(200);
+      expect(okRes.getBody()).toEqual({
+        drafts: [
+          {
+            title: 'ضابِطُ المَقصورِ',
+            content: 'تُقدَّرُ الحركاتُ الثَّلاثُ على الاسمِ المقصورِ للتَّعذُّرِ.',
+            category: 'نحو',
+            book: 'متممة الآجرومية',
+            tags: ['نحو', 'المقصور'],
+          },
+        ],
+      });
+
+      generateContentMock.mockRejectedValueOnce(
+        Object.assign(new Error('RESOURCE_EXHAUSTED'), { status: 429 }),
+      );
+      const rateLimitRes = createMockRes();
+      await extractHandler(
+        createMockReq({
+          method: 'POST',
+          headers: createAuthHeaders(),
+          body: { mode: 'text', text: 'نص تجريبي' },
+        }),
+        rateLimitRes.res,
+      );
+      expect(rateLimitRes.getStatus()).toBe(429);
     });
   });
 });
