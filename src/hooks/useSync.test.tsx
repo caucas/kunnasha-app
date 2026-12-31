@@ -474,4 +474,77 @@ describe('useSync regressions (B1–B4 & Important #2–#5)', () => {
     );
     expect(apiCalls.filter((c) => c === 'GET /api/sync')).toHaveLength(2);
   });
+
+  it('queues batch mutations atomically via queueManyOperations and preserves outbox on markSessionExpired', async () => {
+    const testDb = createTestDb();
+    window.localStorage.setItem(SEED_STORAGE_KEY, '1');
+
+    const pushedIds: string[] = [];
+    let shouldFailWith401 = false;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+
+      if (url === '/api/auth/session' && method === 'GET') {
+        return jsonRes({ authenticated: true });
+      }
+      if (url === '/api/sync' && method === 'GET') {
+        return jsonRes(
+          { fawaid: [CLOUD_NOTE], syncedAt: '2026-12-31T12:00:00.000Z' },
+          200,
+          { ETag: '"etag-batch-1"' },
+        );
+      }
+      if (url === '/api/fawaid' && method === 'POST') {
+        if (shouldFailWith401) {
+          return jsonRes({ error: 'انتهت الجلسة' }, 401);
+        }
+        const body = JSON.parse(String(init?.body)) as Faida;
+        pushedIds.push(body.id);
+        return jsonRes({ faida: body, etag: `"etag-${body.id}"` });
+      }
+      return jsonRes({}, 404);
+    });
+
+    const { result } = renderHook(() => useSync(testDb));
+    await waitFor(() => {
+      expect(result.current.mode).toBe('authenticated');
+      expect(result.current.isSyncing).toBe(false);
+    });
+
+    const noteA = await createFaida(
+      { title: 'دفعة أولى', content: 'نص أول', category: 'نحو' },
+      testDb,
+    );
+    const noteB = await createFaida(
+      { title: 'دفعة ثانية', content: 'نص ثانٍ', category: 'فقه' },
+      testDb,
+    );
+
+    // Trigger 401 on the first push: BOTH items must stay queued in outbox (none silently dropped!)
+    shouldFailWith401 = true;
+    await act(async () => {
+      await result.current.queueManyOperations([
+        { op: 'create', faidaId: noteA.id, payload: noteA },
+        { op: 'create', faidaId: noteB.id, payload: noteB },
+      ]);
+    });
+
+    await waitFor(() => {
+      expect(result.current.mode).toBe('unauthenticated');
+    });
+
+    const outboxAfter401 = await testDb.outbox.toArray();
+    expect(outboxAfter401.map((item) => item.faidaId)).toEqual([noteA.id, noteB.id]);
+
+    // Explicitly calling markSessionExpired must also keep outbox intact and set syncError
+    act(() => {
+      result.current.markSessionExpired('انتهت الجلسة أثناء الاستخراج');
+    });
+    expect(result.current.mode).toBe('unauthenticated');
+    expect(result.current.syncError).toBe('انتهت الجلسة أثناء الاستخراج');
+    expect(await testDb.outbox.count()).toBe(2);
+    expect(pushedIds).toEqual([]);
+  });
 });

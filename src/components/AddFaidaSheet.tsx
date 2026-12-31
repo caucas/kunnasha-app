@@ -53,6 +53,7 @@ type AiInputMode = 'image' | 'text';
 type AiStep = 'input' | 'review-single' | 'review-multi' | 'edit-multi-item';
 
 const MAX_CLIENT_TEXT_LENGTH = 20_000;
+const MAX_SOURCE_HINT_LENGTH = 300;
 
 interface AddFaidaSheetProps {
   isOpen: boolean;
@@ -61,8 +62,12 @@ interface AddFaidaSheetProps {
   syncMode: SyncMode;
   suspendEscape?: boolean;
   onOpenSync: () => void;
+  onSessionExpired?: (message?: string) => void;
   onSave: (input: CreateFaidaInput, editingId?: string) => Promise<void>;
-  onSaveMany: (inputs: CreateFaidaInput[]) => Promise<void>;
+  onSaveMany: (
+    inputs: CreateFaidaInput[],
+    onItemSaved?: (index: number) => void,
+  ) => Promise<void>;
   onClose: () => void;
 }
 
@@ -72,8 +77,12 @@ interface AddFaidaDialogProps {
   syncMode: SyncMode;
   suspendEscape?: boolean;
   onOpenSync: () => void;
+  onSessionExpired?: (message?: string) => void;
   onSave: (input: CreateFaidaInput, editingId?: string) => Promise<void>;
-  onSaveMany: (inputs: CreateFaidaInput[]) => Promise<void>;
+  onSaveMany: (
+    inputs: CreateFaidaInput[],
+    onItemSaved?: (index: number) => void,
+  ) => Promise<void>;
   onClose: () => void;
 }
 
@@ -100,6 +109,7 @@ function AddFaidaDialog({
   syncMode,
   suspendEscape = false,
   onOpenSync,
+  onSessionExpired,
   onSave,
   onSaveMany,
   onClose,
@@ -152,10 +162,15 @@ function AddFaidaDialog({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const previewUrlRef = useRef<string | null>(null);
+  const isMountedRef = useRef(true);
+  const compressionIdRef = useRef(0);
 
-  // Always revoke preview object URL on unmount
+  // Always revoke preview object URL and invalidate pending compressions on unmount
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
+      compressionIdRef.current += 1;
       if (previewUrlRef.current) {
         URL.revokeObjectURL(previewUrlRef.current);
         previewUrlRef.current = null;
@@ -334,12 +349,22 @@ function AddFaidaDialog({
   };
 
   const handleSwitchMode = (nextMode: AddMode) => {
+    if (
+      isExtracting ||
+      isSaving ||
+      isCompressingImage ||
+      (!isEditing && mode === 'ai' && aiStep === 'edit-multi-item')
+    ) {
+      return;
+    }
     setMode(nextMode);
     setSubmitError(null);
     setAiError(null);
   };
 
   const clearPreparedImage = () => {
+    compressionIdRef.current += 1;
+    setIsCompressingImage(false);
     if (previewUrlRef.current) {
       URL.revokeObjectURL(previewUrlRef.current);
       previewUrlRef.current = null;
@@ -352,9 +377,14 @@ function AddFaidaDialog({
 
   const handleImageFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
+    // Reset immediately so picking the exact same file again triggers onChange
+    event.target.value = '';
     if (!file) {
       return;
     }
+
+    const requestId = compressionIdRef.current + 1;
+    compressionIdRef.current = requestId;
 
     setAiError(null);
     setAiWarning(null);
@@ -363,19 +393,33 @@ function AddFaidaDialog({
 
     try {
       const compressed = await compressImageFile(file);
+      if (!isMountedRef.current || compressionIdRef.current !== requestId) {
+        return;
+      }
+
       const previewUrl = URL.createObjectURL(file);
+      if (!isMountedRef.current || compressionIdRef.current !== requestId) {
+        URL.revokeObjectURL(previewUrl);
+        return;
+      }
+
       if (previewUrlRef.current) {
         URL.revokeObjectURL(previewUrlRef.current);
       }
       previewUrlRef.current = previewUrl;
       setPreparedImage({ previewUrl, compressed });
     } catch (err) {
+      if (!isMountedRef.current || compressionIdRef.current !== requestId) {
+        return;
+      }
       clearPreparedImage();
       setAiError(
         err instanceof Error ? err.message : 'تعذّرت معالجة الصورة المختارة',
       );
     } finally {
-      setIsCompressingImage(false);
+      if (isMountedRef.current && compressionIdRef.current === requestId) {
+        setIsCompressingImage(false);
+      }
     }
   };
 
@@ -446,8 +490,15 @@ function AddFaidaDialog({
               ...(sourceHint ? { sourceHint } : {}),
             });
 
+      if (!isMountedRef.current) {
+        return;
+      }
+
       if (!result.ok) {
-        if (result.code === 'unauthorized' || result.code === 'unavailable') {
+        if (result.code === 'unauthorized') {
+          setAiAuthRequired(true);
+          onSessionExpired?.(result.message);
+        } else if (result.code === 'unavailable') {
           setAiAuthRequired(true);
         }
         setAiError(result.message);
@@ -480,7 +531,9 @@ function AddFaidaDialog({
       setAiWarning(result.warning ?? null);
       setAiStep('review-multi');
     } finally {
-      setIsExtracting(false);
+      if (isMountedRef.current) {
+        setIsExtracting(false);
+      }
     }
   };
 
@@ -578,8 +631,11 @@ function AddFaidaDialog({
     setIsSaving(true);
     setSubmitError(null);
 
+    const batch = selectedMultiDrafts;
+    const savedLocalIds = new Set<string>();
+
     try {
-      const inputs: CreateFaidaInput[] = selectedMultiDrafts.map(({ draft }) => ({
+      const inputs: CreateFaidaInput[] = batch.map(({ draft }) => ({
         title: draft.title,
         content: draft.content,
         category: draft.category,
@@ -590,11 +646,25 @@ function AddFaidaDialog({
         comment: draft.comment,
         favorite: false,
       }));
-      await onSaveMany(inputs);
+      await onSaveMany(inputs, (savedIndex) => {
+        const savedItem = batch[savedIndex];
+        if (savedItem) {
+          savedLocalIds.add(savedItem.localId);
+        }
+      });
       onClose();
     } catch (err) {
+      if (savedLocalIds.size > 0) {
+        const remaining = multiDrafts.filter((item) => !savedLocalIds.has(item.localId));
+        setMultiDrafts(remaining);
+        if (remaining.length === 0) {
+          setAiStep('input');
+        }
+      }
       setSubmitError(
-        err instanceof Error ? err.message : 'تعذّر حفظ الفوائد المحددة، يرجى المحاولة مجدداً.',
+        err instanceof Error
+          ? err.message
+          : 'تعذّر حفظ الفوائد المحددة، يرجى المحاولة مجدداً.',
       );
     } finally {
       setIsSaving(false);
@@ -620,13 +690,12 @@ function AddFaidaDialog({
   };
 
   const handleRemoveMultiDraft = (localId: string) => {
-    setMultiDrafts((prev) => {
-      const next = prev.filter((item) => item.localId !== localId);
-      if (next.length === 0) {
-        setAiStep('input');
-      }
-      return next;
-    });
+    const remaining = multiDrafts.filter((item) => item.localId !== localId);
+    setMultiDrafts(remaining);
+    if (remaining.length === 0) {
+      setAiStep('input');
+      setSubmitError(null);
+    }
   };
 
   const showingManualForm =
@@ -638,6 +707,8 @@ function AddFaidaDialog({
   const isEditingMultiDraft = !isEditing && mode === 'ai' && aiStep === 'edit-multi-item';
   const isReviewingMultiAi = !isEditing && mode === 'ai' && aiStep === 'review-multi';
   const isAiInputScreen = !isEditing && mode === 'ai' && aiStep === 'input';
+  const disableModeTabs =
+    isExtracting || isSaving || isCompressingImage || isEditingMultiDraft;
 
   return (
     <div
@@ -693,10 +764,11 @@ function AddFaidaDialog({
                 id="add-tab-manual"
                 type="button"
                 role="tab"
+                disabled={disableModeTabs}
                 aria-selected={mode === 'manual'}
                 aria-controls="add-panel-manual"
                 onClick={() => handleSwitchMode('manual')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-sm font-semibold transition-colors ${
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-sm font-semibold transition-colors disabled:opacity-50 ${
                   mode === 'manual'
                     ? 'bg-card text-accent shadow-xs'
                     : 'text-muted hover:text-ink'
@@ -710,10 +782,11 @@ function AddFaidaDialog({
                 id="add-tab-ai"
                 type="button"
                 role="tab"
+                disabled={disableModeTabs}
                 aria-selected={mode === 'ai'}
                 aria-controls="add-panel-ai"
                 onClick={() => handleSwitchMode('ai')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-sm font-semibold transition-colors ${
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-sm font-semibold transition-colors disabled:opacity-50 ${
                   mode === 'ai'
                     ? 'bg-card text-accent shadow-xs'
                     : 'text-muted hover:text-ink'
@@ -813,6 +886,7 @@ function AddFaidaDialog({
                       id="ai-image-file-input"
                       type="file"
                       accept="image/jpeg,image/png,image/webp,image/*"
+                      disabled={isCompressingImage || isExtracting}
                       onChange={handleImageFileChange}
                       className="sr-only text-base"
                     />
@@ -831,18 +905,26 @@ function AddFaidaDialog({
                             {formatArabicFileSize(preparedImage.compressed.sizeBytes)}
                           </span>
                           <div className="flex items-center gap-1.5">
-                            <label
-                              htmlFor="ai-image-file-input"
-                              className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-line bg-card px-2.5 py-1 font-medium text-ink transition-colors hover:bg-subtle"
-                            >
-                              <RefreshCw className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
-                              <span>تغيير</span>
-                            </label>
                             <button
                               type="button"
+                              disabled={isCompressingImage || isExtracting}
+                              onClick={() => fileInputRef.current?.click()}
+                              className="inline-flex items-center gap-1 rounded-xl border border-line bg-card px-2.5 py-1 font-medium text-ink transition-colors hover:bg-subtle disabled:opacity-50"
+                            >
+                              <RefreshCw
+                                className={`h-3.5 w-3.5 text-muted ${
+                                  isCompressingImage ? 'animate-spin' : ''
+                                }`}
+                                aria-hidden="true"
+                              />
+                              <span>{isCompressingImage ? 'جارٍ الضغط...' : 'تغيير'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isExtracting}
                               onClick={clearPreparedImage}
                               aria-label="إزالة الصورة"
-                              className="inline-flex items-center gap-1 rounded-xl border border-danger/25 bg-danger-soft/70 px-2.5 py-1 font-medium text-danger transition-colors hover:bg-danger-soft"
+                              className="inline-flex items-center gap-1 rounded-xl border border-danger/25 bg-danger-soft/70 px-2.5 py-1 font-medium text-danger transition-colors hover:bg-danger-soft disabled:opacity-50"
                             >
                               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>إزالة</span>
@@ -853,7 +935,12 @@ function AddFaidaDialog({
                     ) : (
                       <label
                         htmlFor="ai-image-file-input"
-                        className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-line-strong bg-subtle/60 px-5 py-7 text-center transition-colors hover:border-accent hover:bg-accent-soft/30"
+                        aria-disabled={isCompressingImage || isExtracting}
+                        className={`flex flex-col items-center justify-center rounded-2xl border border-dashed border-line-strong bg-subtle/60 px-5 py-7 text-center transition-colors ${
+                          isCompressingImage || isExtracting
+                            ? 'pointer-events-none cursor-wait opacity-70'
+                            : 'cursor-pointer hover:border-accent hover:bg-accent-soft/30'
+                        }`}
                       >
                         <span
                           aria-hidden="true"
@@ -935,6 +1022,7 @@ function AddFaidaDialog({
                         <input
                           id="ai-hint-book"
                           type="text"
+                          maxLength={MAX_SOURCE_HINT_LENGTH}
                           value={hintBook}
                           onFocus={() => setShowHintBookSuggestions(true)}
                           onBlur={handleHintBookBlur}
@@ -977,6 +1065,7 @@ function AddFaidaDialog({
                         <input
                           id="ai-hint-author"
                           type="text"
+                          maxLength={MAX_SOURCE_HINT_LENGTH}
                           value={hintAuthor}
                           onFocus={() => setShowHintAuthorSuggestions(true)}
                           onBlur={() => setShowHintAuthorSuggestions(false)}
@@ -1022,6 +1111,7 @@ function AddFaidaDialog({
                         <input
                           id="ai-hint-source-ref"
                           type="text"
+                          maxLength={MAX_SOURCE_HINT_LENGTH}
                           value={hintSourceRef}
                           onChange={(event) => setHintSourceRef(event.target.value)}
                           placeholder="مثال: ج ١ ص ٤٥"
@@ -1051,7 +1141,7 @@ function AddFaidaDialog({
                       <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                       <span>{aiError}</span>
                     </div>
-                    {aiAuthRequired && (
+                    {aiAuthRequired && syncMode === 'authenticated' && (
                       <button
                         type="button"
                         onClick={onOpenSync}
@@ -1074,6 +1164,7 @@ function AddFaidaDialog({
                 <AiDraftsReview
                   items={multiDrafts}
                   warning={aiWarning}
+                  isSaving={isSaving}
                   onToggleSelect={handleToggleDraftSelect}
                   onEditDraft={handleEditMultiDraft}
                   onRemoveDraft={handleRemoveMultiDraft}
@@ -1099,22 +1190,34 @@ function AddFaidaDialog({
                 className="space-y-4"
               >
                 {isReviewingSingleAi && (
-                  <div className="flex items-center justify-between gap-2 rounded-2xl border border-accent/25 bg-accent-soft/70 px-3.5 py-2.5">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-accent">
-                      <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
-                      <span>تم الاستخراج — راجع البيانات قبل الحفظ</span>
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 rounded-2xl border border-accent/25 bg-accent-soft/70 px-3.5 py-2.5">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-accent">
+                        <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        <span>تم الاستخراج — راجع البيانات قبل الحفظ</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAiStep('input');
+                          setSubmitError(null);
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-xl px-2 py-1 text-xs font-semibold text-accent transition-colors hover:bg-accent hover:text-accent-ink"
+                      >
+                        <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>رجوع</span>
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAiStep('input');
-                        setSubmitError(null);
-                      }}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-xl px-2 py-1 text-xs font-semibold text-accent transition-colors hover:bg-accent hover:text-accent-ink"
-                    >
-                      <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>رجوع</span>
-                    </button>
+
+                    {aiWarning && (
+                      <div
+                        role="status"
+                        className="flex items-start gap-2 rounded-2xl border border-bronze/35 bg-bronze-soft/80 px-3.5 py-2.5 text-xs leading-relaxed text-bronze"
+                      >
+                        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                        <span>{aiWarning}</span>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1536,6 +1639,7 @@ export function AddFaidaSheet({
   syncMode,
   suspendEscape,
   onOpenSync,
+  onSessionExpired,
   onSave,
   onSaveMany,
   onClose,
@@ -1554,6 +1658,7 @@ export function AddFaidaSheet({
       syncMode={syncMode}
       suspendEscape={suspendEscape}
       onOpenSync={onOpenSync}
+      onSessionExpired={onSessionExpired}
       onSave={onSave}
       onSaveMany={onSaveMany}
       onClose={onClose}

@@ -11,6 +11,7 @@ import {
 } from './faida.js';
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+export const GEMINI_REQUEST_TIMEOUT_MS = 50_000;
 export const MAX_IMAGE_BASE64_BYTES = 4_000_000;
 export const MAX_EXTRACT_TEXT_LENGTH = 20_000;
 export const MAX_EXTRACTED_DRAFTS = 5;
@@ -75,6 +76,13 @@ export interface GeminiGenerateContentParams {
     responseMimeType: 'application/json';
     responseSchema: Schema;
     temperature?: number;
+    thinkingConfig?: {
+      thinkingBudget: number;
+    };
+    abortSignal?: AbortSignal;
+    httpOptions?: {
+      timeout: number;
+    };
   };
 }
 
@@ -355,7 +363,14 @@ export function sanitizeExtractResponse(
   }
 
   const record = parsed as Record<string, unknown>;
-  const rawDrafts = Array.isArray(record.drafts) ? record.drafts : [];
+  if (!Array.isArray(record.drafts)) {
+    throw new ExtractError(
+      502,
+      'تنسيق استجابة الذكاء الاصطناعي غير صالح — يرجى المحاولة مجدداً',
+    );
+  }
+
+  const rawDrafts = record.drafts;
   const drafts: ExtractedFaidaDraft[] = [];
 
   for (const item of rawDrafts) {
@@ -412,6 +427,12 @@ export function sanitizeExtractResponse(
   const warning = cleanBoundedOptional(record.warning, MAX_WARNING_LENGTH);
 
   if (drafts.length === 0) {
+    if (rawDrafts.length > 0 && !warning) {
+      throw new ExtractError(
+        502,
+        'تنسيق استجابة الذكاء الاصطناعي غير صالح — يرجى المحاولة مجدداً',
+      );
+    }
     return {
       drafts: [],
       warning:
@@ -495,6 +516,12 @@ export interface ExtractFawaidOptions {
   apiKey?: string;
   model?: string;
   client?: GeminiClientLike;
+  timeoutMs?: number;
+}
+
+function isGemini25Model(model: string): boolean {
+  const normalized = model.trim().toLowerCase().replace(/^models\//, '');
+  return normalized.startsWith('gemini-2.5');
 }
 
 export async function extractFawaid(
@@ -503,6 +530,7 @@ export async function extractFawaid(
 ): Promise<ExtractResult> {
   const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY?.trim() ?? '';
   const model = options.model ?? (process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL);
+  const timeoutMs = options.timeoutMs ?? GEMINI_REQUEST_TIMEOUT_MS;
 
   if (!options.client && !apiKey) {
     throw new ExtractError(
@@ -534,20 +562,47 @@ export async function extractFawaid(
           },
         ];
 
+  const controller = new AbortController();
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(() => {
+      const timeoutError = new Error('DEADLINE_EXCEEDED');
+      timeoutError.name = 'TimeoutError';
+      controller.abort(timeoutError);
+      reject(timeoutError);
+    }, timeoutMs);
+  });
+
+  const generateConfig: GeminiGenerateContentParams['config'] = {
+    systemInstruction: EXTRACTION_SYSTEM_INSTRUCTION,
+    responseMimeType: 'application/json',
+    responseSchema: EXTRACTION_RESPONSE_SCHEMA,
+    temperature: 0.2,
+    abortSignal: controller.signal,
+    httpOptions: {
+      timeout: timeoutMs,
+    },
+    ...(isGemini25Model(model) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+  };
+
   let response: { text?: string | null };
   try {
-    response = await client.models.generateContent({
+    const generatePromise = client.models.generateContent({
       model,
       contents,
-      config: {
-        systemInstruction: EXTRACTION_SYSTEM_INSTRUCTION,
-        responseMimeType: 'application/json',
-        responseSchema: EXTRACTION_RESPONSE_SCHEMA,
-        temperature: 0.2,
-      },
+      config: generateConfig,
     });
+    // Prevent unhandled rejection if timeout fires before generatePromise settles
+    generatePromise.catch(() => {});
+
+    response = await Promise.race([generatePromise, timeoutPromise]);
   } catch (error) {
     throw classifyUpstreamError(error);
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
   }
 
   return sanitizeExtractResponse(response.text, input.sourceHint);

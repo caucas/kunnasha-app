@@ -392,10 +392,28 @@ export async function pushDeleteFaida(
   };
 }
 
+export const MAX_CLIENT_EXTRACT_BODY_BYTES = 4_000_000;
+
+function measureUtf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  return text.length;
+}
+
 export async function extractFawaidWithAI(
   payload: ExtractRequestPayload,
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<ExtractFawaidResult> {
+  const serializedBody = JSON.stringify(payload);
+  if (measureUtf8ByteLength(serializedBody) > MAX_CLIENT_EXTRACT_BODY_BYTES) {
+    return {
+      ok: false,
+      code: 'payload_too_large',
+      message: 'حجم الطلب يتجاوز الحد المسموح — يرجى اختيار صورة أصغر أو تقصير النص',
+    };
+  }
+
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return {
       ok: false,
@@ -413,7 +431,7 @@ export async function extractFawaidWithAI(
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      body: JSON.stringify(payload),
+      body: serializedBody,
     });
   } catch {
     return {
@@ -423,24 +441,10 @@ export async function extractFawaidWithAI(
     };
   }
 
-  if (response.status === 404 || response.status === 405 || !isJsonResponse(response)) {
-    return {
-      ok: false,
-      code: 'unavailable',
-      message: 'خدمة الاستخراج بالذكاء الاصطناعي غير متاحة حالياً',
-    };
-  }
-
   const data = await readJsonSafely(response);
 
-  if (data?.available === false) {
-    return {
-      ok: false,
-      code: 'unavailable',
-      message: 'خدمة الاستخراج بالذكاء الاصطناعي غير متاحة حالياً — يعمل التطبيق محلياً',
-    };
-  }
-
+  // Check explicit HTTP error statuses BEFORE non-JSON fallback so Vercel edge
+  // responses (e.g. plain-text 413/502/503/504) are never masked as local preview.
   if (response.status === 401) {
     return {
       ok: false,
@@ -477,11 +481,49 @@ export async function extractFawaidWithAI(
   if (response.status === 503) {
     return {
       ok: false,
-      code: 'unavailable',
+      code: 'server_error',
       message:
         typeof data?.error === 'string'
           ? data.error
           : 'خدمة الاستخراج بالذكاء الاصطناعي غير مفعّلة على الخادم',
+    };
+  }
+
+  if (response.status === 504) {
+    return {
+      ok: false,
+      code: 'server_error',
+      message:
+        typeof data?.error === 'string'
+          ? data.error
+          : 'انتهت مهلة الاستجابة من خدمة الذكاء الاصطناعي — يرجى المحاولة مجدداً',
+    };
+  }
+
+  if (response.status >= 500) {
+    return {
+      ok: false,
+      code: 'server_error',
+      message:
+        typeof data?.error === 'string'
+          ? data.error
+          : 'تعذّر تحليل المحتوى عبر خدمة الذكاء الاصطناعي — يرجى المحاولة مجدداً',
+    };
+  }
+
+  if (response.status === 404 || response.status === 405 || !isJsonResponse(response)) {
+    return {
+      ok: false,
+      code: 'unavailable',
+      message: 'خدمة الاستخراج بالذكاء الاصطناعي غير متاحة حالياً',
+    };
+  }
+
+  if (data?.available === false) {
+    return {
+      ok: false,
+      code: 'unavailable',
+      message: 'خدمة الاستخراج بالذكاء الاصطناعي غير متاحة حالياً — يعمل التطبيق محلياً',
     };
   }
 

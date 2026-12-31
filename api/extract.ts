@@ -8,6 +8,10 @@ import {
 } from './_lib/extract.js';
 import { isPayloadWithinSizeLimit } from './_lib/faida.js';
 
+export const config = {
+  maxDuration: 60,
+};
+
 // Allow base64 image up to 4 MB plus JSON metadata wrapper overhead
 const MAX_RAW_EXTRACT_BODY_BYTES = MAX_IMAGE_BASE64_BYTES + 128_000;
 

@@ -5,7 +5,11 @@ export const PRIMARY_JPEG_QUALITY = 0.82;
 export const FALLBACK_MAX_DIMENSION = 1100;
 export const FALLBACK_JPEG_QUALITY = 0.68;
 export const SAFE_BASE64_THRESHOLD_BYTES = 2_800_000;
-export const HARD_BASE64_LIMIT_BYTES = 3_900_000;
+export const HARD_BASE64_LIMIT_BYTES = 3_500_000;
+
+const JPEG_DATA_URL_PREFIX = 'data:image/jpeg;base64,';
+const SUPPORTED_IMAGE_EXT_RE = /\.(jpe?g|png|webp|heic|heif|gif|bmp|avif)$/i;
+const HAS_EXTENSION_RE = /\.[a-z0-9]+$/i;
 
 export interface CompressedImageResult {
   base64: string;
@@ -68,15 +72,17 @@ export function formatArabicFileSize(bytes: number): string {
   return `${toArabicDigits(mb)} م.ب`;
 }
 
-function isSupportedInputImage(file: Blob): boolean {
-  const mime = file.type.toLowerCase();
-  if (!mime.startsWith('image/')) {
-    return false;
+function isSupportedInputImage(file: File): boolean {
+  const mime = file.type.trim().toLowerCase();
+  if (mime) {
+    return mime.startsWith('image/') && mime !== 'image/svg+xml';
   }
-  if (mime === 'image/svg+xml') {
-    return false;
+  const name = file.name.trim();
+  if (!name || !HAS_EXTENSION_RE.test(name)) {
+    // Some mobile pickers omit both MIME type and extension; let the image decoder decide
+    return true;
   }
-  return true;
+  return SUPPORTED_IMAGE_EXT_RE.test(name);
 }
 
 function loadImageElement(objectUrl: string): Promise<HTMLImageElement> {
@@ -119,6 +125,9 @@ function encodeCanvasJpeg(
     ctx.drawImage(image, 0, 0, width, height);
 
     const dataUrl = canvas.toDataURL('image/jpeg', quality);
+    if (!dataUrl.startsWith(JPEG_DATA_URL_PREFIX)) {
+      throw new Error('تعذّر ضغط الصورة بصيغة JPEG قبل الإرسال');
+    }
     const base64 = stripDataUrlPrefix(dataUrl);
     if (!base64) {
       throw new Error('تعذّر ضغط الصورة قبل الإرسال');

@@ -19,6 +19,7 @@ export interface SelectableDraft {
 interface AiDraftsReviewProps {
   items: readonly SelectableDraft[];
   warning?: string | null;
+  isSaving?: boolean;
   onToggleSelect: (localId: string) => void;
   onEditDraft: (localId: string) => void;
   onRemoveDraft: (localId: string) => void;
@@ -28,6 +29,7 @@ interface AiDraftsReviewProps {
 export function AiDraftsReview({
   items,
   warning,
+  isSaving = false,
   onToggleSelect,
   onEditDraft,
   onRemoveDraft,
@@ -42,7 +44,8 @@ export function AiDraftsReview({
         <button
           type="button"
           onClick={onBackToInput}
-          className="inline-flex shrink-0 items-center gap-1 rounded-xl px-2 py-1 text-xs font-semibold text-accent transition-colors hover:bg-accent hover:text-accent-ink"
+          disabled={isSaving}
+          className="inline-flex shrink-0 items-center gap-1 rounded-xl px-2 py-1 text-xs font-semibold text-accent transition-colors hover:bg-accent hover:text-accent-ink disabled:opacity-50"
         >
           <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
           <span>رجوع</span>
@@ -74,10 +77,15 @@ export function AiDraftsReview({
               }`}
             >
               <div className="mb-2.5 flex items-start justify-between gap-2">
-                <label className="inline-flex cursor-pointer items-center gap-2.5">
+                <label
+                  className={`inline-flex items-center gap-2.5 ${
+                    isSaving ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+                  }`}
+                >
                   <input
                     type="checkbox"
                     checked={selected}
+                    disabled={isSaving}
                     onChange={() => onToggleSelect(localId)}
                     aria-label={`تحديد الفائدة: ${draft.title}`}
                     className="sr-only text-base"
@@ -98,9 +106,10 @@ export function AiDraftsReview({
                 <div className="flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
+                    disabled={isSaving}
                     onClick={() => onEditDraft(localId)}
                     aria-label={`تعديل المسودة: ${draft.title}`}
-                    className="inline-flex items-center gap-1 rounded-xl border border-line bg-subtle/70 px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:bg-subtle"
+                    className="inline-flex items-center gap-1 rounded-xl border border-line bg-subtle/70 px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:bg-subtle disabled:opacity-50"
                   >
                     <Pencil className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
                     <span>تعديل</span>
@@ -108,9 +117,10 @@ export function AiDraftsReview({
 
                   <button
                     type="button"
+                    disabled={isSaving}
                     onClick={() => onRemoveDraft(localId)}
                     aria-label={`حذف المسودة: ${draft.title}`}
-                    className="inline-flex items-center gap-1 rounded-xl border border-danger/25 bg-danger-soft/70 px-2.5 py-1 text-xs font-medium text-danger transition-colors hover:bg-danger-soft"
+                    className="inline-flex items-center gap-1 rounded-xl border border-danger/25 bg-danger-soft/70 px-2.5 py-1 text-xs font-medium text-danger transition-colors hover:bg-danger-soft disabled:opacity-50"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>حذف</span>

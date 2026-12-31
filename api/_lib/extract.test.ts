@@ -263,4 +263,65 @@ describe('api/_lib/extract — Gemini structured extraction & sanitization', () 
       }
     }
   });
+
+  it('rejects schema-violating responses ({}, { drafts: null }, all-invalid drafts) with 502', () => {
+    for (const payload of [
+      '{}',
+      JSON.stringify({ drafts: null }),
+      JSON.stringify({ drafts: 'not-an-array' }),
+      JSON.stringify({ drafts: [{ title: '', content: '' }, { foo: 'bar' }, 'bad'] }),
+    ]) {
+      try {
+        sanitizeExtractResponse(payload);
+        expect.unreachable(`expected 502 for ${payload}`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(ExtractError);
+        expect((err as ExtractError).status).toBe(502);
+      }
+    }
+  });
+
+  it('sets thinkingBudget: 0 for gemini-2.5* models, omits it for older models, and enforces server timeout with 504', async () => {
+    const validated = validateExtractRequest({ mode: 'text', text: 'فائدة نافعة.' });
+
+    const { client: flashClient, spy: flashSpy } = createMockGeminiClient(async () => ({
+      text: JSON.stringify({
+        drafts: [
+          { title: 'عنوان', content: 'محتوى', category: 'نحو', tags: ['نحو'] },
+        ],
+      }),
+    }));
+    await extractFawaid(validated, { client: flashClient });
+    const flashArgs = flashSpy.mock.calls[0]?.[0] as GeminiGenerateContentParams;
+    expect(flashArgs.config.thinkingConfig).toEqual({ thinkingBudget: 0 });
+    expect(flashArgs.config.httpOptions?.timeout).toBe(50_000);
+    expect(flashArgs.config.abortSignal).toBeInstanceOf(AbortSignal);
+
+    const { client: legacyClient, spy: legacySpy } = createMockGeminiClient(async () => ({
+      text: JSON.stringify({
+        drafts: [
+          { title: 'عنوان', content: 'محتوى', category: 'نحو', tags: ['نحو'] },
+        ],
+      }),
+    }));
+    await extractFawaid(validated, { client: legacyClient, model: 'gemini-2.0-flash' });
+    const legacyArgs = legacySpy.mock.calls[0]?.[0] as GeminiGenerateContentParams;
+    expect(legacyArgs.config.thinkingConfig).toBeUndefined();
+
+    let capturedSignal: AbortSignal | undefined;
+    const { client: hangingClient } = createMockGeminiClient(
+      (params) =>
+        new Promise((_resolve, reject) => {
+          capturedSignal = params.config.abortSignal;
+          params.config.abortSignal?.addEventListener('abort', () => {
+            reject(params.config.abortSignal?.reason ?? new Error('aborted'));
+          });
+        }),
+    );
+
+    await expect(
+      extractFawaid(validated, { client: hangingClient, timeoutMs: 25 }),
+    ).rejects.toMatchObject({ status: 504 });
+    expect(capturedSignal?.aborted).toBe(true);
+  });
 });

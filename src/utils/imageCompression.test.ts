@@ -211,12 +211,53 @@ describe('src/utils/imageCompression', () => {
 
     try {
       const file = new File(['huge'], 'huge.jpg', { type: 'image/jpeg' });
+      expect(HARD_BASE64_LIMIT_BYTES).toBe(3_500_000);
       await expect(compressImageFile(file)).rejects.toThrow(
         'حجم الصورة كبير جداً حتى بعد الضغط',
       );
       expect(mock.revokeObjectURL).toHaveBeenCalledWith('blob:mock-image-url');
     } finally {
       mock.restore();
+    }
+  });
+
+  it('handles empty MIME type gracefully by extension and rejects non-JPEG canvas output', async () => {
+    const emptyMimePdf = new File(['%PDF'], 'book.pdf', { type: '' });
+    await expect(compressImageFile(emptyMimePdf)).rejects.toThrow(
+      'يرجى اختيار ملف صورة صالح',
+    );
+
+    const mock = mockImageEnvironment({
+      naturalWidth: 800,
+      naturalHeight: 600,
+      toDataURL: () => 'data:image/jpeg;base64,QUJDRA==',
+    });
+
+    try {
+      const emptyMimeJpg = new File(['jpeg-bytes'], 'camera.JPG', { type: '' });
+      const result = await compressImageFile(emptyMimeJpg);
+      expect(result.mimeType).toBe('image/jpeg');
+      expect(result.base64).toBe('QUJDRA==');
+    } finally {
+      mock.restore();
+    }
+
+    const pngFallbackMock = mockImageEnvironment({
+      naturalWidth: 800,
+      naturalHeight: 600,
+      toDataURL: () => 'data:image/png;base64,QUJDRA==',
+    });
+
+    try {
+      const file = new File(['raw'], 'page.jpg', { type: 'image/jpeg' });
+      await expect(compressImageFile(file)).rejects.toThrow(
+        'تعذّر ضغط الصورة بصيغة JPEG قبل الإرسال',
+      );
+      expect(pngFallbackMock.revokeObjectURL).toHaveBeenCalledWith(
+        'blob:mock-image-url',
+      );
+    } finally {
+      pngFallbackMock.restore();
     }
   });
 });

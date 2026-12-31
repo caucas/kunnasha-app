@@ -483,6 +483,13 @@ export function useSync(database: KunnashaDB = db) {
     setCustomLocalNotes([]);
   }, [database]);
 
+  const markSessionExpired = useCallback((message?: string): void => {
+    authEpochRef.current += 1;
+    modeRef.current = 'unauthenticated';
+    setMode('unauthenticated');
+    setSyncError(message ?? 'انتهت الجلسة — يرجى إعادة تسجيل الدخول');
+  }, []);
+
   const queueOperation = useCallback(
     async (op: OutboxOp, faidaId: string, payload?: Faida): Promise<void> => {
       if (modeRef.current !== 'authenticated' || isMockFaidaId(faidaId)) {
@@ -499,6 +506,47 @@ export function useSync(database: KunnashaDB = db) {
       });
 
       if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        void syncNow({ skipPull: true });
+      }
+    },
+    [database, syncNow],
+  );
+
+  const queueManyOperations = useCallback(
+    async (
+      operations: ReadonlyArray<{ op: OutboxOp; faidaId: string; payload?: Faida }>,
+    ): Promise<void> => {
+      if (modeRef.current !== 'authenticated' || operations.length === 0) {
+        return;
+      }
+
+      let enqueuedAny = false;
+      for (const item of operations) {
+        if (isMockFaidaId(item.faidaId)) {
+          continue;
+        }
+
+        const preserveDelete =
+          item.op === 'delete' &&
+          inFlightOutboxRef.current?.faidaId === item.faidaId &&
+          inFlightOutboxRef.current?.op === 'create';
+
+        await enqueueOutboxOperation(
+          item.op,
+          item.faidaId,
+          item.payload,
+          database,
+          new Date(),
+          { preserveDelete },
+        );
+        enqueuedAny = true;
+      }
+
+      if (
+        enqueuedAny &&
+        modeRef.current === 'authenticated' &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
         void syncNow({ skipPull: true });
       }
     },
@@ -562,7 +610,9 @@ export function useSync(database: KunnashaDB = db) {
     logout,
     syncNow,
     refreshSession,
+    markSessionExpired,
     queueOperation,
+    queueManyOperations,
     uploadLocalNotes,
   };
 }

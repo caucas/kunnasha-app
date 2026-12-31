@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { MOCK_FAWAID } from './data/mockFawaid';
+import { db, enqueueOutboxOperation } from './db/database';
 import { THEME_STORAGE_KEY } from './hooks/useTheme';
 import { CATEGORIES } from './types/faida';
 
@@ -789,6 +790,444 @@ describe('كُنّاشة الفوائد — App Integration', () => {
       expect(pushedCreates[0]?.title).toBe('الفائدة الأولى المختارة');
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+
+  it('handles 503 without login CTA and resets expired session on 401 while preserving outbox', async () => {
+    const user = userEvent.setup();
+    let sessionAuthenticated = true;
+    let extractCallCount = 0;
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+
+        if (url === '/api/auth/session' && method === 'GET') {
+          return new Response(
+            JSON.stringify({ authenticated: sessionAuthenticated }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url === '/api/sync' && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              fawaid: [
+                {
+                  id: 'f_20261231_auth01',
+                  title: 'فائدة سحابية للتحقق',
+                  content: 'نص محفوظ.',
+                  category: 'نحو',
+                  tags: ['نحو'],
+                  favorite: false,
+                  createdAt: '2026-12-30T08:00:00.000Z',
+                  updatedAt: '2026-12-30T08:00:00.000Z',
+                },
+              ],
+              syncedAt: '2026-12-31T09:00:00.000Z',
+            }),
+            {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/json',
+                ETag: '"etag-auth-1"',
+              },
+            },
+          );
+        }
+
+        if (url === '/api/extract' && method === 'POST') {
+          extractCallCount += 1;
+          if (extractCallCount === 1) {
+            return new Response(
+              JSON.stringify({
+                error: 'خدمة الاستخراج بالذكاء الاصطناعي غير مفعّلة على الخادم',
+              }),
+              { status: 503, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+
+          sessionAuthenticated = false;
+          return new Response(
+            JSON.stringify({
+              error: 'انتهت الجلسة أو يلزم تسجيل الدخول أولاً',
+            }),
+            { status: 401, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        return new Response(JSON.stringify({ error: 'Not Found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+    try {
+      await renderLoadedApp();
+      await within(screen.getByRole('region', { name: 'أُضيف حديثاً' })).findByText(
+        'فائدة سحابية للتحقق',
+      );
+
+      // Seed a pending outbox entry to verify 401 does NOT wipe queued offline changes
+      await enqueueOutboxOperation(
+        'create',
+        'f_20261231_queued',
+        {
+          id: 'f_20261231_queued',
+          title: 'فائدة في قائمة الانتظار',
+          content: 'نص منتظر للرفع.',
+          category: 'فقه',
+          tags: ['فقه'],
+          favorite: false,
+          createdAt: '2026-12-31T10:00:00.000Z',
+          updatedAt: '2026-12-31T10:00:00.000Z',
+        },
+        db,
+      );
+      expect(await db.outbox.count()).toBe(1);
+
+      await user.click(screen.getByRole('button', { name: 'إضافة فائدة جديدة' }));
+      const addDialog = screen.getByRole('dialog', { name: 'إضافة فائدة جديدة' });
+
+      await user.click(within(addDialog).getByRole('tab', { name: 'بالذكاء الاصطناعي' }));
+      await user.click(within(addDialog).getByRole('button', { name: 'نص أو ملخص' }));
+      await user.type(within(addDialog).getByLabelText('النص أو الملخص'), 'نص للاختبار.');
+
+      // 1. 503 missing GEMINI_API_KEY shows server config error WITHOUT login/sync CTA
+      await user.click(within(addDialog).getByRole('button', { name: 'استخراج الفوائد' }));
+      expect(
+        await within(addDialog).findByText(
+          'خدمة الاستخراج بالذكاء الاصطناعي غير مفعّلة على الخادم',
+        ),
+      ).toBeInTheDocument();
+      expect(
+        within(addDialog).queryByRole('button', { name: 'فتح المزامنة والحساب' }),
+      ).not.toBeInTheDocument();
+
+      // 2. 401 expired session transitions useSync to unauthenticated without clearing outbox
+      await user.click(within(addDialog).getByRole('button', { name: 'استخراج الفوائد' }));
+      expect(
+        await within(addDialog).findByText('انتهت الجلسة أو يلزم تسجيل الدخول أولاً'),
+      ).toBeInTheDocument();
+
+      const openSyncBtn = within(addDialog).getByRole('button', {
+        name: 'فتح المزامنة والحساب',
+      });
+      await user.click(openSyncBtn);
+
+      const syncDialog = await screen.findByRole('dialog', { name: 'المزامنة والحساب' });
+      expect(within(syncDialog).getByLabelText('رمز الدخول')).toBeInTheDocument();
+      expect(await db.outbox.count()).toBe(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('edits one draft out of 3 without losing the others and saves 2+ drafts in one batch to IndexedDB and outbox', async () => {
+    const user = userEvent.setup();
+    const pushedCreates: Array<Record<string, unknown>> = [];
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+
+        if (url === '/api/auth/session' && method === 'GET') {
+          return new Response(JSON.stringify({ authenticated: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (url === '/api/sync' && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              fawaid: [
+                {
+                  id: 'f_20261231_base3',
+                  title: 'فائدة سابقة',
+                  content: 'نص سابق.',
+                  category: 'حديث',
+                  tags: ['حديث'],
+                  favorite: false,
+                  createdAt: '2026-12-30T08:00:00.000Z',
+                  updatedAt: '2026-12-30T08:00:00.000Z',
+                },
+              ],
+              syncedAt: '2026-12-31T09:00:00.000Z',
+            }),
+            {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/json',
+                ETag: '"etag-init-3"',
+              },
+            },
+          );
+        }
+
+        if (url === '/api/extract' && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              drafts: [
+                {
+                  title: 'المسودة الأولى',
+                  content: 'نص المسودة الأولى المشكول.',
+                  category: 'نحو',
+                  tags: ['نحو'],
+                },
+                {
+                  title: 'المسودة الثانية',
+                  content: 'نص المسودة الثانية المشكول.',
+                  category: 'فقه',
+                  tags: ['فقه'],
+                },
+                {
+                  title: 'المسودة الثالثة',
+                  content: 'نص المسودة الثالثة المشكول.',
+                  category: 'لغة',
+                  tags: ['لغة'],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url === '/api/fawaid' && method === 'POST') {
+          const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          pushedCreates.push(parsed);
+          return new Response(
+            JSON.stringify({ faida: parsed, etag: `"etag-batch-${pushedCreates.length}"` }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        return new Response(JSON.stringify({ error: 'Not Found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+    try {
+      await renderLoadedApp();
+      await within(screen.getByRole('region', { name: 'أُضيف حديثاً' })).findByText(
+        'فائدة سابقة',
+      );
+
+      await user.click(screen.getByRole('button', { name: 'إضافة فائدة جديدة' }));
+      const dialog = screen.getByRole('dialog', { name: 'إضافة فائدة جديدة' });
+
+      await user.click(within(dialog).getByRole('tab', { name: 'بالذكاء الاصطناعي' }));
+      await user.click(within(dialog).getByRole('button', { name: 'نص أو ملخص' }));
+      await user.type(
+        within(dialog).getByLabelText('النص أو الملخص'),
+        'ملخص فيه ثلاث فوائد علمية.',
+      );
+      await user.click(within(dialog).getByRole('button', { name: 'استخراج الفوائد' }));
+
+      expect(await within(dialog).findByText('المسودة الأولى')).toBeInTheDocument();
+      expect(within(dialog).getByText('المسودة الثانية')).toBeInTheDocument();
+      expect(within(dialog).getByText('المسودة الثالثة')).toBeInTheDocument();
+      expect(
+        within(dialog).getByRole('button', { name: 'حفظ المحدد (٣)' }),
+      ).toBeInTheDocument();
+
+      // Edit draft #1 and verify mode tabs are locked while editing
+      await user.click(
+        within(dialog).getByRole('button', { name: 'تعديل المسودة: المسودة الأولى' }),
+      );
+      expect(within(dialog).getByRole('tab', { name: 'يدوياً' })).toBeDisabled();
+      expect(
+        within(dialog).getByRole('tab', { name: 'بالذكاء الاصطناعي' }),
+      ).toBeDisabled();
+
+      const titleField = within(dialog).getByLabelText(/عنوان الفائدة/);
+      await user.clear(titleField);
+      await user.type(titleField, 'المسودة الأولى (معدّلة)');
+      await user.click(within(dialog).getByRole('button', { name: 'اعتماد التعديل' }));
+
+      // Return to list: edited draft updated and drafts #2 & #3 preserved
+      expect(
+        await within(dialog).findByText('المسودة الأولى (معدّلة)'),
+      ).toBeInTheDocument();
+      expect(within(dialog).getByText('المسودة الثانية')).toBeInTheDocument();
+      expect(within(dialog).getByText('المسودة الثالثة')).toBeInTheDocument();
+
+      // Uncheck draft #3 and save the 2 remaining drafts in one batch
+      await user.click(
+        within(dialog).getByRole('checkbox', {
+          name: 'تحديد الفائدة: المسودة الثالثة',
+        }),
+      );
+      await user.click(within(dialog).getByRole('button', { name: 'حفظ المحدد (٢)' }));
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      const recentSection = screen.getByRole('region', { name: 'أُضيف حديثاً' });
+      expect(
+        await within(recentSection).findByText('المسودة الأولى (معدّلة)'),
+      ).toBeInTheDocument();
+      expect(within(recentSection).getByText('المسودة الثانية')).toBeInTheDocument();
+      expect(screen.queryByText('المسودة الثالثة')).not.toBeInTheDocument();
+
+      await waitFor(() => {
+        expect(pushedCreates).toHaveLength(2);
+      });
+      expect(pushedCreates.map((item) => item.title)).toEqual([
+        'المسودة الأولى (معدّلة)',
+        'المسودة الثانية',
+      ]);
+      await waitFor(async () => {
+        expect(await db.outbox.count()).toBe(0);
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('manages photo preview URL.createObjectURL/revokeObjectURL on select, replace, remove, and close during compression', async () => {
+    const user = userEvent.setup();
+    let urlCounter = 0;
+    const createdUrls: string[] = [];
+    const revokedUrls: string[] = [];
+
+    const createObjectURL = vi.fn(() => {
+      urlCounter += 1;
+      const url = `blob:kunnasha-test-${urlCounter}`;
+      createdUrls.push(url);
+      return url;
+    });
+    const revokeObjectURL = vi.fn((url: string) => {
+      revokedUrls.push(url);
+    });
+
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: createObjectURL,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: revokeObjectURL,
+    });
+
+    let deferImageLoad = false;
+    const deferred: { release: (() => void) | null } = { release: null };
+
+    class ControllableMockImage {
+      naturalWidth = 1200;
+      naturalHeight = 900;
+      width = 1200;
+      height = 900;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+
+      set src(_value: string) {
+        if (deferImageLoad) {
+          deferred.release = () => {
+            this.onload?.();
+          };
+        } else {
+          queueMicrotask(() => {
+            this.onload?.();
+          });
+        }
+      }
+    }
+
+    vi.stubGlobal('Image', ControllableMockImage);
+
+    const originalCreateElement = document.createElement.bind(document);
+    const createElementSpy = vi
+      .spyOn(document, 'createElement')
+      .mockImplementation((tagName: string) => {
+        if (tagName.toLowerCase() !== 'canvas') {
+          return originalCreateElement(tagName);
+        }
+        const ctx = {
+          fillStyle: '',
+          fillRect: vi.fn(),
+          drawImage: vi.fn(),
+        };
+        const fakeCanvas = {
+          width: 0,
+          height: 0,
+          getContext: vi.fn(() => ctx),
+          toDataURL: vi.fn(() => 'data:image/jpeg;base64,QUJDRA=='),
+        };
+        return fakeCanvas as unknown as HTMLCanvasElement;
+      });
+
+    try {
+      await renderLoadedApp();
+
+      await user.click(screen.getByRole('button', { name: 'إضافة فائدة جديدة' }));
+      const dialog = screen.getByRole('dialog', { name: 'إضافة فائدة جديدة' });
+      await user.click(within(dialog).getByRole('tab', { name: 'بالذكاء الاصطناعي' }));
+
+      const fileInput = dialog.querySelector<HTMLInputElement>('#ai-image-file-input');
+      expect(fileInput).not.toBeNull();
+
+      // 1. Select first photo -> creates compression URL (revoked) + preview URL
+      const photo1 = new File(['photo-1'], 'page1.jpg', { type: 'image/jpeg' });
+      await user.upload(fileInput!, photo1);
+      const previewImg1 = await within(dialog).findByAltText('معاينة صورة الصفحة المختارة');
+      const firstPreviewUrl = previewImg1.getAttribute('src');
+      expect(firstPreviewUrl).toBeTruthy();
+
+      // 2. Replace with second photo -> revokes first preview URL
+      const photo2 = new File(['photo-2'], 'page2.jpg', { type: 'image/jpeg' });
+      await user.upload(fileInput!, photo2);
+      await waitFor(() => {
+        expect(revokedUrls).toContain(firstPreviewUrl);
+      });
+      const secondPreviewUrl = within(dialog)
+        .getByAltText('معاينة صورة الصفحة المختارة')
+        .getAttribute('src');
+      expect(secondPreviewUrl).toBeTruthy();
+      expect(secondPreviewUrl).not.toBe(firstPreviewUrl);
+
+      // 3. Remove photo -> revokes second preview URL
+      await user.click(within(dialog).getByRole('button', { name: 'إزالة الصورة' }));
+      expect(revokedUrls).toContain(secondPreviewUrl);
+      expect(
+        within(dialog).queryByAltText('معاينة صورة الصفحة المختارة'),
+      ).not.toBeInTheDocument();
+
+      // 4. Start compressing a third photo, close dialog mid-compression, then finish compression
+      deferImageLoad = true;
+      const photo3 = new File(['photo-3'], 'page3.jpg', { type: 'image/jpeg' });
+      const uploadPromise = user.upload(fileInput!, photo3);
+
+      await waitFor(() => {
+        expect(deferred.release).not.toBeNull();
+      });
+      expect(within(dialog).getByRole('tab', { name: 'يدوياً' })).toBeDisabled();
+
+      const urlsBeforeClose = createdUrls.length;
+      await user.click(within(dialog).getByRole('button', { name: 'إغلاق' }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      // Now finish the deferred image load after dialog unmounted
+      deferred.release?.();
+      await uploadPromise;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      // No new preview URL may be created after unmount, and every created URL must be revoked
+      expect(createdUrls).toHaveLength(urlsBeforeClose);
+      expect(new Set(revokedUrls)).toEqual(new Set(createdUrls));
+    } finally {
+      createElementSpy.mockRestore();
+      vi.unstubAllGlobals();
     }
   });
 });

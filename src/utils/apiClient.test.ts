@@ -287,6 +287,65 @@ describe('src/utils/apiClient', () => {
       await extractFawaidWithAI({ mode: 'text', text: 'نص' }, serverErrorFetch),
     ).toMatchObject({ ok: false, code: 'server_error' });
 
+    const missingKey503Fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: 'خدمة الاستخراج بالذكاء الاصطناعي غير مفعّلة على الخادم',
+        }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'نص' }, missingKey503Fetch),
+    ).toEqual({
+      ok: false,
+      code: 'server_error',
+      message: 'خدمة الاستخراج بالذكاء الاصطناعي غير مفعّلة على الخادم',
+    });
+
+    const nonJsonTimeout504 = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response('FUNCTION_INVOCATION_TIMEOUT', {
+        status: 504,
+        headers: { 'Content-Type': 'text/plain' },
+      }),
+    );
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'نص' }, nonJsonTimeout504),
+    ).toMatchObject({ ok: false, code: 'server_error' });
+
+    const nonJsonGateway502 = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response('<html>502 Bad Gateway</html>', {
+        status: 502,
+        headers: { 'Content-Type': 'text/html' },
+      }),
+    );
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'نص' }, nonJsonGateway502),
+    ).toMatchObject({ ok: false, code: 'server_error' });
+
+    const nonJsonTooLarge413 = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response('FUNCTION_PAYLOAD_TOO_LARGE', {
+        status: 413,
+        headers: { 'Content-Type': 'text/plain' },
+      }),
+    );
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'نص' }, nonJsonTooLarge413),
+    ).toMatchObject({ ok: false, code: 'payload_too_large' });
+
+    const oversizedClientFetch = vi.fn<typeof fetch>();
+    expect(
+      await extractFawaidWithAI(
+        {
+          mode: 'image',
+          mimeType: 'image/jpeg',
+          imageBase64: 'A'.repeat(4_000_010),
+        },
+        oversizedClientFetch,
+      ),
+    ).toMatchObject({ ok: false, code: 'payload_too_large' });
+    expect(oversizedClientFetch).not.toHaveBeenCalled();
+
     const networkErrorFetch = vi
       .fn<typeof fetch>()
       .mockRejectedValue(new TypeError('Failed to fetch'));
