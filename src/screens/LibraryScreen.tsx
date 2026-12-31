@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
-import { ArrowDownUp, Star, Tag, X } from 'lucide-react';
+import { ArrowDownUp, Download, Star, Tag, X } from 'lucide-react';
 import { CATEGORIES, type Category, type Faida } from '../types/faida';
+import type { BulkExportTarget } from '../components/BulkExportSheet';
 import { FaidaCard } from '../components/FaidaCard';
 import { sortFawaidByDate, type SortOrder } from '../utils/fawaid';
 import { formatFaidaCount, toArabicDigits } from '../utils/formatters';
@@ -11,6 +12,7 @@ interface LibraryScreenProps {
   selectedTag: string | null;
   onSelectTag: (tag: string | null) => void;
   onSelectFaida: (faida: Faida) => void;
+  onOpenBulkExport: (target: BulkExportTarget) => void;
 }
 
 type CategoryFilter = 'all' | Category;
@@ -21,6 +23,7 @@ export function LibraryScreen({
   selectedTag,
   onSelectTag,
   onSelectFaida,
+  onOpenBulkExport,
 }: LibraryScreenProps) {
   const [selectedCategory, setSelectedCategory] = useState<CategoryFilter>('all');
   const [favoritesOnly, setFavoritesOnly] = useState(false);
@@ -57,13 +60,55 @@ export function LibraryScreen({
     onSelectTag(null);
   };
 
+  const handleOpenExport = () => {
+    const parts: string[] = [];
+    if (selectedCategory !== 'all') {
+      parts.push(`قسم ${selectedCategory}`);
+    }
+    if (favoritesOnly) {
+      parts.push('المفضلة');
+    }
+    if (selectedTag) {
+      parts.push(`#${selectedTag}`);
+    }
+
+    const scopeLabel =
+      parts.length > 0 ? `المكتبة · ${parts.join(' · ')}` : 'جميع فوائد المكتبة';
+    const filenameBase =
+      parts.length > 0 ? `كناشة-${parts.join('-')}` : 'كناشة-الفوائد';
+
+    onOpenBulkExport({
+      scopeLabel,
+      filenameBase,
+      fawaid: filteredFawaid,
+    });
+  };
+
   return (
     <div className="space-y-4">
-      <div className="flex items-baseline justify-between gap-2">
-        <h2 className="text-xl font-bold text-ink">المكتبة</h2>
-        <span className="text-xs font-medium text-muted">
-          {formatFaidaCount(filteredFawaid.length)}
-        </span>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-baseline gap-2.5">
+          <h2 className="text-xl font-bold text-ink">المكتبة</h2>
+          <span className="text-xs font-medium text-muted">
+            {formatFaidaCount(filteredFawaid.length)}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleOpenExport}
+          disabled={filteredFawaid.length === 0}
+          aria-label="تصدير الفوائد المعروضة"
+          title={
+            filteredFawaid.length === 0
+              ? 'لا توجد فوائد للتصدير'
+              : 'تصدير الفوائد المعروضة'
+          }
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-line bg-card px-3 py-1.5 text-xs font-semibold text-ink transition-colors hover:border-accent/40 hover:bg-accent-soft hover:text-accent disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>تصدير</span>
+        </button>
       </div>
 
       <div

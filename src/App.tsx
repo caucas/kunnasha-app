@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import type { CreateFaidaInput } from './db/database';
 import type { Faida } from './types/faida';
 import { useFawaid } from './hooks/useFawaid';
@@ -9,6 +9,13 @@ import { BottomNav, type NavTab } from './components/BottomNav';
 import { FaidaDetailSheet } from './components/FaidaDetailSheet';
 import { AddFaidaSheet } from './components/AddFaidaSheet';
 import { SyncSheet } from './components/SyncSheet';
+import { ExportFaidaSheet } from './components/ExportFaidaSheet';
+import {
+  BulkExportSheet,
+  type BulkExportTarget,
+} from './components/BulkExportSheet';
+import { PrintView, type PrintJob } from './components/PrintView';
+import { PwaUpdateBanner } from './components/PwaUpdateBanner';
 import { HomeScreen } from './screens/HomeScreen';
 import { LibraryScreen } from './screens/LibraryScreen';
 import { BooksScreen } from './screens/BooksScreen';
@@ -40,6 +47,11 @@ export function App({ referenceDate }: AppProps) {
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [selectedFaidaState, setSelectedFaidaState] =
     useState<SelectedFaidaState | null>(null);
+  const [exportingFaidaId, setExportingFaidaId] = useState<string | null>(null);
+  const [bulkExportTarget, setBulkExportTarget] =
+    useState<BulkExportTarget | null>(null);
+  const [printJob, setPrintJob] = useState<PrintJob | null>(null);
+  const printJobIdRef = useRef(0);
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [editingFaida, setEditingFaida] = useState<Faida | null>(null);
   const [isSyncOpen, setIsSyncOpen] = useState(false);
@@ -51,6 +63,13 @@ export function App({ referenceDate }: AppProps) {
     }
     return fawaid.find((item) => item.id === selectedFaidaState.id) ?? null;
   }, [fawaid, selectedFaidaState]);
+
+  const exportingFaida = useMemo(() => {
+    if (!exportingFaidaId) {
+      return null;
+    }
+    return fawaid.find((item) => item.id === exportingFaidaId) ?? null;
+  }, [exportingFaidaId, fawaid]);
 
   const handleSelectTab = useCallback((tab: NavTab) => {
     setActiveTab(tab);
@@ -74,6 +93,37 @@ export function App({ referenceDate }: AppProps) {
   const handleOpenEdit = useCallback((faida: Faida) => {
     setEditingFaida(faida);
     setIsAddOpen(true);
+  }, []);
+
+  const handleOpenExportFaida = useCallback((faida: Faida) => {
+    setExportingFaidaId(faida.id);
+  }, []);
+
+  const handlePrintFawaid = useCallback(
+    (items: readonly Faida[], title: string, subtitle?: string) => {
+      if (items.length === 0) {
+        return;
+      }
+      printJobIdRef.current += 1;
+      setPrintJob({
+        id: printJobIdRef.current,
+        title,
+        subtitle,
+        fawaid: [...items],
+      });
+    },
+    [],
+  );
+
+  const handlePrintSingleFaida = useCallback(
+    (faida: Faida) => {
+      handlePrintFawaid([faida], faida.title, faida.book);
+    },
+    [handlePrintFawaid],
+  );
+
+  const handleClearPrintJob = useCallback(() => {
+    setPrintJob(null);
   }, []);
 
   const handleCloseAddSheet = useCallback(() => {
@@ -151,6 +201,7 @@ export function App({ referenceDate }: AppProps) {
     async (id: string) => {
       await removeFaida(id);
       setSelectedFaidaState(null);
+      setExportingFaidaId((prev) => (prev === id ? null : prev));
       await queueOperation('delete', id);
     },
     [queueOperation, removeFaida],
@@ -166,111 +217,134 @@ export function App({ referenceDate }: AppProps) {
   );
 
   return (
-    <div className="min-h-dvh bg-paper text-ink">
-      <Header
-        isDark={isDark}
-        onToggleTheme={toggleTheme}
-        syncVisualState={sync.visualState}
-        pendingCount={sync.pendingCount}
-        onOpenSync={() => setIsSyncOpen(true)}
-      />
+    <>
+      <div className="min-h-dvh bg-paper text-ink print:hidden">
+        <Header
+          isDark={isDark}
+          onToggleTheme={toggleTheme}
+          syncVisualState={sync.visualState}
+          pendingCount={sync.pendingCount}
+          onOpenSync={() => setIsSyncOpen(true)}
+        />
 
-      <main className="mx-auto max-w-lg px-4 pt-5 pb-safe-nav">
-        {error && (
-          <div
-            role="alert"
-            className="mb-4 rounded-2xl border border-danger/30 bg-danger-soft px-4 py-3 text-sm font-medium text-danger"
-          >
-            {error}
-          </div>
-        )}
+        <PwaUpdateBanner />
 
-        {isLoading ? (
-          <div className="space-y-4" role="status" aria-live="polite">
-            <div className="h-12 animate-pulse rounded-2xl bg-subtle" />
-            <div className="h-44 animate-pulse rounded-3xl bg-subtle" />
-            <div className="h-32 animate-pulse rounded-2xl bg-subtle" />
-            <p className="text-center text-xs text-muted">جارٍ تحميل الفوائد...</p>
-          </div>
-        ) : (
-          <>
-            {activeTab === 'home' && (
-              <HomeScreen
-                fawaid={fawaid}
-                referenceDate={referenceDate}
-                onSelectFaida={handleSelectFaida}
-                onGoToLibrary={() => handleSelectTab('library')}
-                onOpenAdd={handleOpenCreate}
-              />
-            )}
+        <main className="mx-auto max-w-lg px-4 pt-5 pb-safe-nav">
+          {error && (
+            <div
+              role="alert"
+              className="mb-4 rounded-2xl border border-danger/30 bg-danger-soft px-4 py-3 text-sm font-medium text-danger"
+            >
+              {error}
+            </div>
+          )}
 
-            {activeTab === 'library' && (
-              <LibraryScreen
-                fawaid={fawaid}
-                allTags={suggestions.tags}
-                selectedTag={selectedLibraryTag}
-                onSelectTag={setSelectedLibraryTag}
-                onSelectFaida={(item) => handleSelectFaida(item)}
-              />
-            )}
+          {isLoading ? (
+            <div className="space-y-4" role="status" aria-live="polite">
+              <div className="h-12 animate-pulse rounded-2xl bg-subtle" />
+              <div className="h-44 animate-pulse rounded-3xl bg-subtle" />
+              <div className="h-32 animate-pulse rounded-2xl bg-subtle" />
+              <p className="text-center text-xs text-muted">جارٍ تحميل الفوائد...</p>
+            </div>
+          ) : (
+            <>
+              {activeTab === 'home' && (
+                <HomeScreen
+                  fawaid={fawaid}
+                  referenceDate={referenceDate}
+                  onSelectFaida={handleSelectFaida}
+                  onGoToLibrary={() => handleSelectTab('library')}
+                  onOpenAdd={handleOpenCreate}
+                />
+              )}
 
-            {activeTab === 'books' && (
-              <BooksScreen
-                fawaid={fawaid}
-                onSelectFaida={(item) => handleSelectFaida(item)}
-              />
-            )}
-          </>
-        )}
-      </main>
+              {activeTab === 'library' && (
+                <LibraryScreen
+                  fawaid={fawaid}
+                  allTags={suggestions.tags}
+                  selectedTag={selectedLibraryTag}
+                  onSelectTag={setSelectedLibraryTag}
+                  onSelectFaida={(item) => handleSelectFaida(item)}
+                  onOpenBulkExport={setBulkExportTarget}
+                />
+              )}
 
-      <BottomNav
-        activeTab={activeTab}
-        onSelectTab={handleSelectTab}
-        onOpenAdd={handleOpenCreate}
-      />
+              {activeTab === 'books' && (
+                <BooksScreen
+                  fawaid={fawaid}
+                  onSelectFaida={(item) => handleSelectFaida(item)}
+                  onOpenBulkExport={setBulkExportTarget}
+                />
+              )}
+            </>
+          )}
+        </main>
 
-      <FaidaDetailSheet
-        faida={selectedFaida}
-        highlightQuery={selectedFaidaState?.highlightQuery}
-        suspendEscape={isAddOpen || isSyncOpen}
-        onClose={() => setSelectedFaidaState(null)}
-        onEdit={handleOpenEdit}
-        onToggleFavorite={handleToggleFavorite}
-        onDelete={handleDeleteFaida}
-        onSelectTag={handleSelectTagFromDetail}
-      />
+        <BottomNav
+          activeTab={activeTab}
+          onSelectTab={handleSelectTab}
+          onOpenAdd={handleOpenCreate}
+        />
 
-      <AddFaidaSheet
-        isOpen={isAddOpen}
-        editingFaida={editingFaida}
-        suggestions={suggestions}
-        syncMode={sync.mode}
-        suspendEscape={isSyncOpen}
-        onOpenSync={() => setIsSyncOpen(true)}
-        onSessionExpired={markSessionExpired}
-        onSave={handleSaveFaida}
-        onSaveMany={handleSaveManyFawaid}
-        onClose={handleCloseAddSheet}
-      />
+        <FaidaDetailSheet
+          faida={selectedFaida}
+          highlightQuery={selectedFaidaState?.highlightQuery}
+          suspendEscape={isAddOpen || isSyncOpen || exportingFaida !== null}
+          onClose={() => setSelectedFaidaState(null)}
+          onEdit={handleOpenEdit}
+          onExport={handleOpenExportFaida}
+          onToggleFavorite={handleToggleFavorite}
+          onDelete={handleDeleteFaida}
+          onSelectTag={handleSelectTagFromDetail}
+        />
 
-      <SyncSheet
-        isOpen={isSyncOpen}
-        mode={sync.mode}
-        isSyncing={sync.isSyncing}
-        isOnline={sync.isOnline}
-        pendingCount={sync.pendingCount}
-        lastSyncedAt={sync.lastSyncedAt}
-        syncError={sync.syncError}
-        customLocalNotes={sync.customLocalNotes}
-        onLogin={sync.login}
-        onLogout={sync.logout}
-        onSyncNow={sync.syncNow}
-        onRefreshSession={sync.refreshSession}
-        onUploadLocalNotes={sync.uploadLocalNotes}
-        onClose={() => setIsSyncOpen(false)}
-      />
-    </div>
+        <ExportFaidaSheet
+          faida={exportingFaida}
+          suspendEscape={isSyncOpen}
+          onPrint={handlePrintSingleFaida}
+          onClose={() => setExportingFaidaId(null)}
+        />
+
+        <BulkExportSheet
+          target={bulkExportTarget}
+          suspendEscape={isSyncOpen}
+          onPrint={handlePrintFawaid}
+          onClose={() => setBulkExportTarget(null)}
+        />
+
+        <AddFaidaSheet
+          isOpen={isAddOpen}
+          editingFaida={editingFaida}
+          suggestions={suggestions}
+          syncMode={sync.mode}
+          suspendEscape={isSyncOpen}
+          onOpenSync={() => setIsSyncOpen(true)}
+          onSessionExpired={markSessionExpired}
+          onSave={handleSaveFaida}
+          onSaveMany={handleSaveManyFawaid}
+          onClose={handleCloseAddSheet}
+        />
+
+        <SyncSheet
+          isOpen={isSyncOpen}
+          mode={sync.mode}
+          isSyncing={sync.isSyncing}
+          isOnline={sync.isOnline}
+          pendingCount={sync.pendingCount}
+          lastSyncedAt={sync.lastSyncedAt}
+          syncError={sync.syncError}
+          customLocalNotes={sync.customLocalNotes}
+          onLogin={sync.login}
+          onLogout={sync.logout}
+          onSyncNow={sync.syncNow}
+          onRefreshSession={sync.refreshSession}
+          onUploadLocalNotes={sync.uploadLocalNotes}
+          onClose={() => setIsSyncOpen(false)}
+        />
+      </div>
+
+      <PrintView job={printJob} onComplete={handleClearPrintJob} />
+    </>
   );
 }
 

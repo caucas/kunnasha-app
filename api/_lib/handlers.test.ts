@@ -112,7 +112,7 @@ beforeEach(() => {
   process.env.GITHUB_DATA_REPO = 'caucas/kunnasha-data';
   process.env.GITHUB_DATA_BRANCH = 'main';
   process.env.GEMINI_API_KEY = 'test-gemini-api-key';
-  process.env.GEMINI_MODEL = 'gemini-2.5-flash';
+  process.env.GEMINI_MODEL = 'gemini-3.5-flash-lite';
 });
 
 afterEach(() => {
