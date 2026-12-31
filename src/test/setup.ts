@@ -1,6 +1,8 @@
+import 'fake-indexeddb/auto';
 import '@testing-library/jest-dom/vitest';
 import { cleanup } from '@testing-library/react';
 import { afterEach, beforeEach, vi } from 'vitest';
+import { db } from '../db/database';
 
 beforeEach(() => {
   Object.defineProperty(window, 'scrollTo', {
@@ -25,8 +27,9 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  await db.fawaid.clear();
   window.localStorage.clear();
   document.documentElement.classList.remove('dark');
   document.body.style.overflow = '';
