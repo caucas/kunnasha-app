@@ -1,34 +1,38 @@
 import { useMemo, useState } from 'react';
-import { BookOpen, ChevronLeft, Search, Sparkles, X } from 'lucide-react';
+import { BookOpen, ChevronLeft, Plus, Search, Sparkles, X } from 'lucide-react';
 import type { Faida } from '../types/faida';
 import { CategoryChip } from '../components/CategoryChip';
 import { FaidaCard } from '../components/FaidaCard';
-import {
-  filterFawaidBySubstring,
-  getDailyFaida,
-  sortFawaidNewestFirst,
-} from '../utils/fawaid';
+import { searchFawaid } from '../utils/arabicSearch';
+import { getDailyFaida, sortFawaidNewestFirst } from '../utils/fawaid';
 import { formatArabicExcerpt, formatFaidaCount } from '../utils/formatters';
 
 interface HomeScreenProps {
   fawaid: readonly Faida[];
-  onSelectFaida: (faida: Faida) => void;
+  referenceDate?: Date;
+  onSelectFaida: (faida: Faida, searchQuery?: string) => void;
   onGoToLibrary: () => void;
+  onOpenAdd: () => void;
 }
 
 export function HomeScreen({
   fawaid,
+  referenceDate,
   onSelectFaida,
   onGoToLibrary,
+  onOpenAdd,
 }: HomeScreenProps) {
   const [searchQuery, setSearchQuery] = useState('');
 
   const trimmedQuery = searchQuery.trim();
-  const dailyFaida = useMemo(() => getDailyFaida(fawaid), [fawaid]);
+  const dailyFaida = useMemo(
+    () => getDailyFaida(fawaid, referenceDate),
+    [fawaid, referenceDate],
+  );
   const recentFawaid = useMemo(() => sortFawaidNewestFirst(fawaid), [fawaid]);
   const searchResults = useMemo(
-    () => (trimmedQuery ? filterFawaidBySubstring(recentFawaid, trimmedQuery) : []),
-    [recentFawaid, trimmedQuery],
+    () => (trimmedQuery ? searchFawaid(fawaid, trimmedQuery) : []),
+    [fawaid, trimmedQuery],
   );
 
   return (
@@ -75,16 +79,21 @@ export function HomeScreen({
           {searchResults.length > 0 ? (
             <div className="space-y-3">
               {searchResults.map((faida) => (
-                <FaidaCard key={faida.id} faida={faida} onSelect={onSelectFaida} />
+                <FaidaCard
+                  key={faida.id}
+                  faida={faida}
+                  highlightQuery={trimmedQuery}
+                  onSelect={(item) => onSelectFaida(item, trimmedQuery)}
+                />
               ))}
             </div>
           ) : (
             <div className="card-surface rounded-2xl p-8 text-center">
               <p className="mb-1.5 text-base font-semibold text-ink">
-                لم يُعثر على نتائج مطابقة
+                لا توجد نتائج مطابقة للبحث
               </p>
               <p className="mb-4 text-sm text-muted">
-                جرّب كلمة أخرى من عنوان الفائدة أو الكتاب أو الوسوم.
+                جرّب كلمة أخرى من عنوان الفائدة أو النص أو الكتاب أو الوسوم.
               </p>
               <button
                 type="button"
@@ -95,6 +104,23 @@ export function HomeScreen({
               </button>
             </div>
           )}
+        </section>
+      ) : fawaid.length === 0 ? (
+        <section className="card-surface rounded-3xl p-8 text-center">
+          <p className="mb-1.5 text-base font-bold text-ink">
+            كُنّاشتك فارغة حالياً
+          </p>
+          <p className="mb-5 text-sm leading-relaxed text-muted">
+            ابدأ بتدوين أول فائدة علمية من قراءاتك أو دروسك لتجدها هنا دائماً.
+          </p>
+          <button
+            type="button"
+            onClick={onOpenAdd}
+            className="inline-flex items-center gap-1.5 rounded-2xl bg-accent px-4 py-2.5 text-sm font-semibold text-accent-ink transition-colors hover:bg-accent-hover"
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            <span>إضافة أول فائدة</span>
+          </button>
         </section>
       ) : (
         <>
@@ -155,7 +181,11 @@ export function HomeScreen({
 
             <div className="space-y-3">
               {recentFawaid.map((faida) => (
-                <FaidaCard key={faida.id} faida={faida} onSelect={onSelectFaida} />
+                <FaidaCard
+                  key={faida.id}
+                  faida={faida}
+                  onSelect={(item) => onSelectFaida(item)}
+                />
               ))}
             </div>
           </section>

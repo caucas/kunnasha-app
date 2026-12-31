@@ -1,16 +1,23 @@
 import { BookOpen, ChevronLeft, Star } from 'lucide-react';
 import type { Faida } from '../types/faida';
-import { formatArabicExcerpt } from '../utils/formatters';
+import { getSearchExcerpt } from '../utils/arabicSearch';
 import { CategoryChip } from './CategoryChip';
+import { HighlightedText } from './HighlightedText';
 
 interface FaidaCardProps {
   faida: Faida;
   onSelect: (faida: Faida) => void;
   hideBook?: boolean;
+  highlightQuery?: string;
 }
 
-export function FaidaCard({ faida, onSelect, hideBook = false }: FaidaCardProps) {
-  const excerpt = formatArabicExcerpt(faida.content, 118);
+export function FaidaCard({
+  faida,
+  onSelect,
+  hideBook = false,
+  highlightQuery,
+}: FaidaCardProps) {
+  const excerpt = getSearchExcerpt(faida.content, 118, highlightQuery);
 
   return (
     <article className="card-surface overflow-hidden rounded-2xl transition-colors hover:border-line-strong">
@@ -37,21 +44,27 @@ export function FaidaCard({ faida, onSelect, hideBook = false }: FaidaCardProps)
         </div>
 
         <h3 className="mb-2 text-[0.98rem] font-semibold leading-relaxed text-ink">
-          {faida.title}
+          <HighlightedText text={faida.title} query={highlightQuery} />
         </h3>
 
-        <p className="font-faida text-[1.0625rem] text-ink/90">{excerpt}</p>
+        <p className="font-faida text-[1.0625rem] text-ink/90">
+          <HighlightedText text={excerpt} query={highlightQuery} />
+        </p>
 
         {!hideBook && faida.book && (
           <div className="mt-3 flex items-center gap-1.5 border-t border-line/70 pt-2.5 text-xs leading-relaxed text-muted">
             <BookOpen className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden="true" />
-            <span className="min-w-0 truncate py-0.5 font-medium">{faida.book}</span>
+            <span className="min-w-0 truncate py-0.5 font-medium">
+              <HighlightedText text={faida.book} query={highlightQuery} />
+            </span>
             {faida.sourceRef && (
               <>
                 <span className="text-faint" aria-hidden="true">
                   ·
                 </span>
-                <span className="truncate py-0.5 text-faint">{faida.sourceRef}</span>
+                <span className="truncate py-0.5 text-faint">
+                  <HighlightedText text={faida.sourceRef} query={highlightQuery} />
+                </span>
               </>
             )}
           </div>
@@ -59,7 +72,7 @@ export function FaidaCard({ faida, onSelect, hideBook = false }: FaidaCardProps)
 
         {hideBook && faida.sourceRef && (
           <div className="mt-3 border-t border-line/70 pt-2.5 text-xs leading-relaxed text-faint">
-            {faida.sourceRef}
+            <HighlightedText text={faida.sourceRef} query={highlightQuery} />
           </div>
         )}
       </button>
