@@ -1,0 +1,201 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg-paper: #faf8f3;
+  --bg-subtle: #f2ede3;
+  --bg-card: #ffffff;
+  --bg-featured: #fdfaf2;
+  --bg-overlay: rgba(28, 25, 23, 0.44);
+
+  --text-ink: #1c1917;
+  --text-muted: #57534e;
+  --text-faint: #78716c;
+
+  --border-line: #e7e1d6;
+  --border-strong: #d6cec0;
+
+  --accent: #1b6b52;
+  --accent-hover: #14533f;
+  --accent-soft: #e8f3ee;
+  --accent-ink: #ffffff;
+
+  --bronze: #96642a;
+  --bronze-soft: #f7efe2;
+
+  --shadow-card: 0 1px 2px rgba(28, 25, 23, 0.04), 0 4px 12px rgba(28, 25, 23, 0.03);
+  --shadow-elevated: 0 10px 30px rgba(28, 25, 23, 0.12);
+  --shadow-fab: 0 6px 20px rgba(27, 107, 82, 0.34);
+
+  color-scheme: light;
+}
+
+.dark {
+  --bg-paper: #121210;
+  --bg-subtle: #181815;
+  --bg-card: #1c1c19;
+  --bg-featured: #22211c;
+  --bg-overlay: rgba(0, 0, 0, 0.66);
+
+  --text-ink: #f2efe9;
+  --text-muted: #aba499;
+  --text-faint: #847e74;
+
+  --border-line: #2c2b26;
+  --border-strong: #3d3b34;
+
+  --accent: #4aa684;
+  --accent-hover: #5bb896;
+  --accent-soft: #1a2d25;
+  --accent-ink: #0c1712;
+
+  --bronze: #d4a158;
+  --bronze-soft: #2b2419;
+
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-elevated: 0 14px 36px rgba(0, 0, 0, 0.52);
+  --shadow-fab: 0 6px 22px rgba(0, 0, 0, 0.45);
+
+  color-scheme: dark;
+}
+
+@theme inline {
+  --font-sans: 'IBM Plex Sans Arabic', system-ui, -apple-system, sans-serif;
+  --font-amiri: 'Amiri', Georgia, serif;
+
+  --color-paper: var(--bg-paper);
+  --color-subtle: var(--bg-subtle);
+  --color-card: var(--bg-card);
+  --color-featured: var(--bg-featured);
+
+  --color-ink: var(--text-ink);
+  --color-muted: var(--text-muted);
+  --color-faint: var(--text-faint);
+
+  --color-line: var(--border-line);
+  --color-line-strong: var(--border-strong);
+
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-ink: var(--accent-ink);
+
+  --color-bronze: var(--bronze);
+  --color-bronze-soft: var(--bronze-soft);
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--bg-paper);
+    color: var(--text-ink);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background-color: var(--bg-paper);
+    color: var(--text-ink);
+    overflow-x: clip;
+  }
+
+  button,
+  [role='button'] {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+.font-faida {
+  font-family: var(--font-amiri);
+  line-height: 2.05;
+}
+
+.card-surface {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-line);
+  box-shadow: var(--shadow-card);
+}
+
+.featured-surface {
+  background-color: var(--bg-featured);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-card);
+}
+
+.fab-shadow {
+  box-shadow: var(--shadow-fab);
+}
+
+.sheet-surface {
+  background-color: var(--bg-card);
+  box-shadow: var(--shadow-elevated);
+}
+
+.backdrop-surface {
+  background-color: var(--bg-overlay);
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.pb-safe {
+  padding-block-end: env(safe-area-inset-bottom, 0px);
+}
+
+.pb-safe-nav {
+  padding-block-end: calc(8.25rem + env(safe-area-inset-bottom, 0px));
+}
+
+.fab-offset {
+  inset-block-end: calc(5.25rem + env(safe-area-inset-bottom, 0px));
+}
+
+@keyframes sheet-up {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-sheet-up {
+  animation: sheet-up 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-fade-in {
+  animation: fade-in 160ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-sheet-up,
+  .animate-fade-in {
+    animation: none;
+  }
+}
