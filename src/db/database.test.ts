@@ -230,5 +230,92 @@ describe('database — KunnashaDB with fake-indexeddb', () => {
     const mergedIds = merged.map((item) => item.id);
     expect(mergedIds).toContain(cloudNote.id);
     expect(mergedIds).toContain(offlineNew.id);
+    // B4: customLocal is also preserved on non-empty cloud until uploaded
+    expect(mergedIds).toContain(customLocal.id);
+  });
+
+  it('never enqueues starter MOCK_FAWAID IDs into outbox and issues fresh seq on coalescing (B2 + B4)', async () => {
+    const testDb = createIsolatedDb();
+    window.localStorage.setItem(SEED_STORAGE_KEY, '1');
+
+    // Starter mock must be rejected silently
+    const demoMock = MOCK_FAWAID[0]!;
+    await enqueueOutboxOperation('update', demoMock.id, demoMock, testDb);
+    await enqueueOutboxOperation('delete', demoMock.id, undefined, testDb);
+    expect(await getOutboxItems(testDb)).toEqual([]);
+
+    // Coalescing update -> fresh seq so deleting old seq never drops newer payload
+    const note = await createFaida(
+      { title: 'قبل التحديث', content: 'نص', category: 'نحو' },
+      testDb,
+    );
+    await enqueueOutboxOperation('update', note.id, note, testDb);
+    const firstSeq = (await getOutboxItems(testDb))[0]?.seq;
+    expect(typeof firstSeq).toBe('number');
+
+    const edited = await updateFaida(note.id, { title: 'بعد التحديث' }, testDb);
+    await enqueueOutboxOperation('update', note.id, edited, testDb);
+    const secondSeq = (await getOutboxItems(testDb))[0]?.seq;
+    expect(secondSeq).not.toBe(firstSeq);
+    expect(secondSeq).toBeGreaterThan(firstSeq!);
+
+    // In-flight create + delete with preserveDelete keeps a delete entry instead of cancelling
+    const creating = await createFaida(
+      { title: 'قيد الإنشاء', content: 'نص', category: 'فقه' },
+      testDb,
+    );
+    await enqueueOutboxOperation('create', creating.id, creating, testDb);
+    await enqueueOutboxOperation('delete', creating.id, undefined, testDb, new Date(), {
+      preserveDelete: true,
+    });
+    const finalItems = await getOutboxItems(testDb);
+    const deleteEntry = finalItems.find((item) => item.faidaId === creating.id);
+    expect(deleteEntry?.op).toBe('delete');
+  });
+
+  it('removes previously synced notes deleted remotely, honors pendingDeletes, and blocks mock re-seeding after cloud sync', async () => {
+    const testDb = createIsolatedDb();
+    window.localStorage.setItem(SEED_STORAGE_KEY, '1');
+
+    const cloudA = {
+      id: 'f_20261231_clda1',
+      title: 'سحابية أ',
+      content: 'نص أ',
+      category: 'حديث' as const,
+      tags: [],
+      favorite: false,
+      createdAt: '2026-12-31T08:00:00.000Z',
+      updatedAt: '2026-12-31T08:00:00.000Z',
+    };
+    const cloudB = {
+      id: 'f_20261231_cldb2',
+      title: 'سحابية ب',
+      content: 'نص ب',
+      category: 'فقه' as const,
+      tags: [],
+      favorite: false,
+      createdAt: '2026-12-31T09:00:00.000Z',
+      updatedAt: '2026-12-31T09:00:00.000Z',
+    };
+
+    // First sync brings A and B
+    await reconcileCloudFawaid([cloudA, cloudB], testDb);
+    expect((await getAllFawaid(testDb)).map((i) => i.id).sort()).toEqual([
+      cloudA.id,
+      cloudB.id,
+    ]);
+
+    // Queue offline local delete for A while remote deletes B
+    await deleteFaida(cloudA.id, testDb);
+    await enqueueOutboxOperation('delete', cloudA.id, undefined, testDb);
+
+    // Next sync has only A on cloud (B deleted remotely) -> A stays deleted (pendingDelete), B removed!
+    const res = await reconcileCloudFawaid([cloudA], testDb);
+    expect(res.customLocalNotes).toEqual([]);
+    expect(await getAllFawaid(testDb)).toEqual([]);
+
+    // Even if localStorage seed flag is cleared later, syncMeta prevents re-seeding mocks
+    window.localStorage.removeItem(SEED_STORAGE_KEY);
+    expect(await getAllFawaid(testDb)).toEqual([]);
   });
 });

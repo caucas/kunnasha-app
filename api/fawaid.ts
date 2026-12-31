@@ -1,6 +1,10 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { parseJsonBody, requireAuth } from './_lib/auth.js';
-import { isValidFaidaId, validateFaidaPayload } from './_lib/faida.js';
+import {
+  isPayloadWithinSizeLimit,
+  isValidFaidaId,
+  validateFaidaPayload,
+} from './_lib/faida.js';
 import { commitFaidaChange, GitHubSyncError } from './_lib/github.js';
 
 function readDeleteId(req: VercelRequest): string | null {
@@ -29,6 +33,11 @@ export default async function handler(
 
   try {
     if (req.method === 'POST') {
+      if (!isPayloadWithinSizeLimit(req.body)) {
+        res.status(413).json({ error: 'حجم بيانات الفائدة يتجاوز الحد المسموح' });
+        return;
+      }
+
       const body = parseJsonBody(req.body);
       const validation = validateFaidaPayload(body);
       if (!validation.ok) {
@@ -55,6 +64,11 @@ export default async function handler(
     }
 
     if (req.method === 'PATCH') {
+      if (!isPayloadWithinSizeLimit(req.body)) {
+        res.status(413).json({ error: 'حجم بيانات الفائدة يتجاوز الحد المسموح' });
+        return;
+      }
+
       const body = parseJsonBody(req.body);
       const validation = validateFaidaPayload(body);
       if (!validation.ok) {
@@ -67,25 +81,25 @@ export default async function handler(
 
       const result = await commitFaidaChange((current) => {
         const existing = current.find((item) => item.id === incoming.id);
-        if (!existing) {
-          throw new GitHubSyncError(404, 'لم يُعثر على الفائدة المطلوبة لتحديثها');
-        }
+        savedFaida = existing
+          ? {
+              ...incoming,
+              createdAt: existing.createdAt,
+            }
+          : incoming;
 
-        savedFaida = {
-          ...incoming,
-          createdAt: existing.createdAt,
-        };
-
-        const nextFawaid = current.map((item) =>
-          item.id === savedFaida.id ? savedFaida : item,
-        );
+        const nextFawaid = existing
+          ? current.map((item) => (item.id === savedFaida.id ? savedFaida : item))
+          : [savedFaida, ...current];
 
         return {
           nextFawaid,
           change: {
             action: 'upsert',
             faida: savedFaida,
-            commitMessage: `Update faida ${savedFaida.id}`,
+            commitMessage: existing
+              ? `Update faida ${savedFaida.id}`
+              : `Add faida ${savedFaida.id}`,
           },
         };
       });

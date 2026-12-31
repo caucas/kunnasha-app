@@ -5,6 +5,8 @@ import type { Category, Faida } from '../types/faida';
 export const SEED_STORAGE_KEY = 'kunnasha_seeded_v1';
 export const SYNC_META_ETAG = 'etag';
 export const SYNC_META_LAST_SYNCED_AT = 'lastSyncedAt';
+export const SYNC_META_SYNCED_IDS = 'syncedIds';
+export const SYNC_META_SEEDED = 'seeded';
 
 const MOCK_FAWAID_IDS = new Set<string>(MOCK_FAWAID.map((item) => item.id));
 
@@ -153,12 +155,31 @@ export async function ensureSeeded(database: KunnashaDB = db): Promise<void> {
   }
 
   const task = (async () => {
-    const count = await database.fawaid.count();
-    if (count === 0) {
-      await database.fawaid.bulkPut(
-        MOCK_FAWAID.map((item) => ({ ...item, tags: [...item.tags] })),
-      );
-    }
+    await database.transaction(
+      'rw',
+      database.fawaid,
+      database.syncMeta,
+      async () => {
+        if (readSeedFlag()) {
+          return;
+        }
+        const [seededRecord, syncedRecord] = await Promise.all([
+          database.syncMeta.get(SYNC_META_SEEDED),
+          database.syncMeta.get(SYNC_META_SYNCED_IDS),
+        ]);
+        if (seededRecord?.value === '1' || syncedRecord !== undefined) {
+          return;
+        }
+
+        const count = await database.fawaid.count();
+        if (count === 0) {
+          await database.fawaid.bulkPut(
+            MOCK_FAWAID.map((item) => ({ ...item, tags: [...item.tags] })),
+          );
+        }
+        await database.syncMeta.put({ key: SYNC_META_SEEDED, value: '1' });
+      },
+    );
     writeSeedFlag();
   })().finally(() => {
     pendingSeeds.delete(database);
@@ -282,13 +303,40 @@ export async function toggleFavorite(
   return updated;
 }
 
+function parseSyncedIds(raw: string | undefined): Set<string> {
+  if (!raw) {
+    return new Set<string>();
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return new Set<string>(
+        parsed.filter((item): item is string => typeof item === 'string'),
+      );
+    }
+  } catch {
+    // Ignore malformed metadata
+  }
+  return new Set<string>();
+}
+
+export interface EnqueueOutboxOptions {
+  preserveDelete?: boolean;
+}
+
 export async function enqueueOutboxOperation(
   op: OutboxOp,
   faidaId: string,
   payload?: Faida,
   database: KunnashaDB = db,
   now: Date = new Date(),
+  options?: EnqueueOutboxOptions,
 ): Promise<void> {
+  // Starter demo notes must NEVER enter the sync outbox or reach GitHub
+  if (isMockFaidaId(faidaId)) {
+    return;
+  }
+
   const timestamp = now.toISOString();
 
   await database.transaction('rw', database.outbox, async () => {
@@ -320,47 +368,33 @@ export async function enqueueOutboxOperation(
     }
 
     // Coalescing state machine:
-    // create + update -> create (latest payload)
-    // create + delete -> remove entry completely
-    // update + update -> update (latest payload)
-    // update + delete -> delete (no payload)
-    // delete + create -> create (latest payload)
-    if (existing.op === 'create' && op === 'update') {
-      await database.outbox.put({
-        ...existing,
-        op: 'create',
-        payload,
-      });
-      return;
-    }
-
-    if (existing.op === 'create' && op === 'delete') {
+    // Always delete the old seq and insert a fresh row (new auto-increment seq)
+    // so an in-flight flush removing oldSeq can never delete a newer edit/delete.
+    // - create + update -> create (latest payload)
+    // - create + delete -> remove completely (unless create is currently in-flight)
+    // - update + update -> update (latest payload)
+    // - update + delete -> delete (no payload)
+    // - delete + create -> create (latest payload)
+    if (existing.op === 'create' && op === 'delete' && !options?.preserveDelete) {
       await database.outbox.delete(existing.seq);
       return;
     }
 
-    if (existing.op === 'update' && op === 'update') {
-      await database.outbox.put({
-        ...existing,
-        op: 'update',
-        payload,
-      });
-      return;
-    }
+    const nextOp: OutboxOp =
+      existing.op === 'create' && op === 'update'
+        ? 'create'
+        : existing.op === 'update' && op === 'update'
+          ? 'update'
+          : existing.op === 'update' && op === 'delete'
+            ? 'delete'
+            : op;
 
-    if (existing.op === 'update' && op === 'delete') {
-      await database.outbox.put({
-        ...existing,
-        op: 'delete',
-        payload: undefined,
-      });
-      return;
-    }
-
-    await database.outbox.put({
-      ...existing,
-      op,
-      payload: op === 'delete' ? undefined : payload,
+    await database.outbox.delete(existing.seq);
+    await database.outbox.add({
+      faidaId,
+      op: nextOp,
+      payload: nextOp === 'delete' ? undefined : payload,
+      createdAt: timestamp,
     });
   });
 }
@@ -401,7 +435,78 @@ export async function setSyncMeta(
 }
 
 export async function clearSyncMeta(database: KunnashaDB = db): Promise<void> {
-  await database.syncMeta.clear();
+  await database.syncMeta.bulkDelete([
+    SYNC_META_ETAG,
+    SYNC_META_LAST_SYNCED_AT,
+    SYNC_META_SYNCED_IDS,
+  ]);
+}
+
+export async function markFaidaSynced(
+  faidaId: string,
+  database: KunnashaDB = db,
+): Promise<void> {
+  if (isMockFaidaId(faidaId)) {
+    return;
+  }
+  await database.transaction('rw', database.syncMeta, async () => {
+    const record = await database.syncMeta.get(SYNC_META_SYNCED_IDS);
+    const ids = parseSyncedIds(record?.value);
+    ids.add(faidaId);
+    await database.syncMeta.put({
+      key: SYNC_META_SYNCED_IDS,
+      value: JSON.stringify(Array.from(ids)),
+    });
+  });
+}
+
+export async function unmarkFaidaSynced(
+  faidaId: string,
+  database: KunnashaDB = db,
+): Promise<void> {
+  await database.transaction('rw', database.syncMeta, async () => {
+    const record = await database.syncMeta.get(SYNC_META_SYNCED_IDS);
+    if (!record) {
+      return;
+    }
+    const ids = parseSyncedIds(record.value);
+    if (ids.delete(faidaId)) {
+      await database.syncMeta.put({
+        key: SYNC_META_SYNCED_IDS,
+        value: JSON.stringify(Array.from(ids)),
+      });
+    }
+  });
+}
+
+export async function getUnuploadedLocalNotes(
+  database: KunnashaDB = db,
+): Promise<Faida[]> {
+  return database.transaction(
+    'r',
+    database.fawaid,
+    database.outbox,
+    database.syncMeta,
+    async () => {
+      const [localItems, outboxItems, syncedRecord] = await Promise.all([
+        database.fawaid.toArray(),
+        database.outbox.toArray(),
+        database.syncMeta.get(SYNC_META_SYNCED_IDS),
+      ]);
+
+      const syncedIds = parseSyncedIds(syncedRecord?.value);
+      const queuedIds = new Set(outboxItems.map((item) => item.faidaId));
+
+      return localItems
+        .filter(
+          (item) =>
+            !isMockFaidaId(item.id) &&
+            !syncedIds.has(item.id) &&
+            !queuedIds.has(item.id),
+        )
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    },
+  );
 }
 
 export async function reconcileCloudFawaid(
@@ -410,76 +515,98 @@ export async function reconcileCloudFawaid(
 ): Promise<{ customLocalNotes: Faida[] }> {
   let customLocalNotes: Faida[] = [];
 
-  await database.transaction('rw', database.fawaid, database.outbox, async () => {
-    const outboxItems = await database.outbox.toArray();
-    const pendingDeletes = new Set<string>();
-    const pendingUpserts = new Map<string, OutboxItem>();
+  await database.transaction(
+    'rw',
+    database.fawaid,
+    database.outbox,
+    database.syncMeta,
+    async () => {
+      const [outboxItems, currentLocal, syncedRecord] = await Promise.all([
+        database.outbox.toArray(),
+        database.fawaid.toArray(),
+        database.syncMeta.get(SYNC_META_SYNCED_IDS),
+      ]);
 
-    for (const item of outboxItems) {
-      if (item.op === 'delete') {
-        pendingDeletes.add(item.faidaId);
-      } else {
-        pendingUpserts.set(item.faidaId, item);
+      const previouslySyncedIds = parseSyncedIds(syncedRecord?.value);
+      const pendingDeletes = new Set<string>();
+      const pendingUpserts = new Map<string, OutboxItem>();
+      const mockOutboxSeqs: number[] = [];
+
+      for (const item of outboxItems) {
+        if (isMockFaidaId(item.faidaId)) {
+          if (typeof item.seq === 'number') {
+            mockOutboxSeqs.push(item.seq);
+          }
+          continue;
+        }
+        if (item.op === 'delete') {
+          pendingDeletes.add(item.faidaId);
+        } else {
+          pendingUpserts.set(item.faidaId, item);
+        }
       }
-    }
 
-    const currentLocal = await database.fawaid.toArray();
-    const localById = new Map(currentLocal.map((item) => [item.id, item]));
+      if (mockOutboxSeqs.length > 0) {
+        await database.outbox.bulkDelete(mockOutboxSeqs);
+      }
 
-    if (cloudFawaid.length === 0) {
-      // Cloud repository is empty: strip starter demo mocks so they are never uploaded,
-      // while keeping any custom user-created local notes and unsynced outbox items.
-      const keptMap = new Map<string, Faida>();
+      const localById = new Map(currentLocal.map((item) => [item.id, item]));
+      const cloudIds = new Set(cloudFawaid.map((item) => item.id));
+      const merged = new Map<string, Faida>();
 
+      // 1. Add all cloud items except those pending local deletion
+      for (const cloudItem of cloudFawaid) {
+        if (!pendingDeletes.has(cloudItem.id)) {
+          merged.set(cloudItem.id, { ...cloudItem, tags: [...cloudItem.tags] });
+        }
+      }
+
+      // 2. Strip starter demo mocks while preserving custom user-created local notes
+      //    that have never been synced to the cloud (works for both empty and non-empty cloud).
+      const preservedLocal: Faida[] = [];
       for (const localItem of currentLocal) {
+        if (isMockFaidaId(localItem.id)) {
+          continue;
+        }
         if (pendingDeletes.has(localItem.id)) {
           continue;
         }
-        if (!isMockFaidaId(localItem.id) || pendingUpserts.has(localItem.id)) {
-          keptMap.set(localItem.id, localItem);
+        if (merged.has(localItem.id) || pendingUpserts.has(localItem.id)) {
+          continue;
+        }
+        if (!previouslySyncedIds.has(localItem.id)) {
+          merged.set(localItem.id, localItem);
+          preservedLocal.push(localItem);
         }
       }
 
+      // 3. Apply pending local upserts on top of cloud state (never clobber unsynced edits)
       for (const [id, outboxItem] of pendingUpserts) {
-        if (!keptMap.has(id) && outboxItem.payload) {
-          keptMap.set(id, outboxItem.payload);
+        const localVersion = localById.get(id) ?? outboxItem.payload;
+        if (localVersion && !isMockFaidaId(localVersion.id)) {
+          merged.set(id, localVersion);
         }
       }
 
-      customLocalNotes = Array.from(keptMap.values()).filter(
-        (item) => !isMockFaidaId(item.id) && !pendingUpserts.has(item.id),
+      customLocalNotes = preservedLocal.sort((a, b) =>
+        b.createdAt.localeCompare(a.createdAt),
       );
 
       await database.fawaid.clear();
-      if (keptMap.size > 0) {
-        await database.fawaid.bulkPut(Array.from(keptMap.values()));
+      if (merged.size > 0) {
+        await database.fawaid.bulkPut(Array.from(merged.values()));
       }
+
+      await database.syncMeta.bulkPut([
+        {
+          key: SYNC_META_SYNCED_IDS,
+          value: JSON.stringify(Array.from(cloudIds)),
+        },
+        { key: SYNC_META_SEEDED, value: '1' },
+      ]);
       writeSeedFlag();
-      return;
-    }
-
-    // Cloud has real data: merge cloud items while preserving any unsynced outbox changes
-    const merged = new Map<string, Faida>();
-
-    for (const cloudItem of cloudFawaid) {
-      if (!pendingDeletes.has(cloudItem.id)) {
-        merged.set(cloudItem.id, { ...cloudItem, tags: [...cloudItem.tags] });
-      }
-    }
-
-    for (const [id, outboxItem] of pendingUpserts) {
-      const localVersion = localById.get(id) ?? outboxItem.payload;
-      if (localVersion) {
-        merged.set(id, localVersion);
-      }
-    }
-
-    await database.fawaid.clear();
-    if (merged.size > 0) {
-      await database.fawaid.bulkPut(Array.from(merged.values()));
-    }
-    writeSeedFlag();
-  });
+    },
+  );
 
   return { customLocalNotes };
 }

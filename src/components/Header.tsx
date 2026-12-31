@@ -7,9 +7,10 @@ import {
   Moon,
   RefreshCw,
   Sun,
+  WifiOff,
 } from 'lucide-react';
 import type { SyncVisualState } from '../hooks/useSync';
-import { toArabicDigits } from '../utils/formatters';
+import { formatPendingChangesCount, toArabicDigits } from '../utils/formatters';
 
 interface HeaderProps {
   isDark: boolean;
@@ -26,9 +27,11 @@ function getSyncAriaLabel(state: SyncVisualState, pendingCount: number): string 
     case 'synced':
       return 'المزامنة والحساب — متزامن مع السحابة';
     case 'pending':
-      return `المزامنة والحساب — ${toArabicDigits(pendingCount)} تغييرات بانتظار الرفع`;
+      return `المزامنة والحساب — ${formatPendingChangesCount(pendingCount)} بانتظار الرفع`;
     case 'error':
       return 'المزامنة والحساب — تعذّرت المزامنة';
+    case 'offline':
+      return 'المزامنة والحساب — تعذّر الاتصال بالخادم';
     case 'unauthenticated':
       return 'المزامنة والحساب — غير مسجّل الدخول';
     case 'local':
@@ -71,7 +74,7 @@ export function Header({
             className={`relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border bg-card transition-colors hover:bg-subtle active:scale-95 ${
               syncVisualState === 'error'
                 ? 'border-danger/40 text-danger'
-                : syncVisualState === 'pending'
+                : syncVisualState === 'pending' || syncVisualState === 'offline'
                   ? 'border-bronze/50 text-bronze'
                   : syncVisualState === 'synced' || syncVisualState === 'syncing'
                     ? 'border-accent/40 text-accent'
@@ -102,6 +105,13 @@ export function Header({
                 aria-hidden="true"
               />
             )}
+            {syncVisualState === 'offline' && (
+              <WifiOff
+                className="h-[1.15rem] w-[1.15rem]"
+                strokeWidth={1.9}
+                aria-hidden="true"
+              />
+            )}
             {(syncVisualState === 'local' || syncVisualState === 'unauthenticated') && (
               <CloudOff
                 className="h-[1.15rem] w-[1.15rem]"
@@ -113,7 +123,7 @@ export function Header({
             {pendingCount > 0 && (
               <span
                 aria-hidden="true"
-                className="absolute -top-1.5 -end-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-bronze px-1 text-[0.65rem] font-bold text-white"
+                className="absolute -top-1.5 -end-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-bronze px-1 text-[0.65rem] font-bold text-bronze-ink"
               >
                 {toArabicDigits(pendingCount)}
               </span>

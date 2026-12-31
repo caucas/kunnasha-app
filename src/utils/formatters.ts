@@ -51,6 +51,22 @@ export function formatBookCount(count: number): string {
   return `${toArabicDigits(count)} كتاباً`;
 }
 
+export function formatPendingChangesCount(count: number): string {
+  if (count <= 0) {
+    return 'لا توجد تغييرات';
+  }
+  if (count === 1) {
+    return 'تغيير واحد';
+  }
+  if (count === 2) {
+    return 'تغييران';
+  }
+  if (count <= 10) {
+    return `${toArabicDigits(count)} تغييرات`;
+  }
+  return `${toArabicDigits(count)} تغييراً`;
+}
+
 export function formatArabicDate(isoDate: string): string {
   const parsed = new Date(isoDate);
   if (Number.isNaN(parsed.getTime())) {

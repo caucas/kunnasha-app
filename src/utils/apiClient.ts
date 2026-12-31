@@ -13,13 +13,14 @@ export class ApiError extends Error {
 export type SessionCheckResult =
   | { status: 'authenticated' }
   | { status: 'unauthenticated' }
-  | { status: 'unavailable' };
+  | { status: 'unavailable' }
+  | { status: 'offline' };
 
 export type LoginResult =
   | { ok: true }
   | {
       ok: false;
-      code: 'invalid_passcode' | 'unavailable' | 'server_error';
+      code: 'invalid_passcode' | 'unavailable' | 'network_error' | 'server_error';
       message: string;
     };
 
@@ -50,6 +51,10 @@ async function readJsonSafely(response: Response): Promise<Record<string, unknow
 export async function checkSession(
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<SessionCheckResult> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { status: 'offline' };
+  }
+
   try {
     const response = await fetchImpl('/api/auth/session', {
       method: 'GET',
@@ -57,25 +62,28 @@ export async function checkSession(
       headers: { Accept: 'application/json' },
     });
 
+    if (response.status >= 500) {
+      return { status: 'offline' };
+    }
+
     if (response.status === 404 || !isJsonResponse(response)) {
       return { status: 'unavailable' };
     }
 
     const data = await readJsonSafely(response);
-    if (
-      !response.ok ||
-      !data ||
-      data.available === false ||
-      typeof data.authenticated !== 'boolean'
-    ) {
+    if (data?.available === false) {
       return { status: 'unavailable' };
+    }
+
+    if (!response.ok || !data || typeof data.authenticated !== 'boolean') {
+      return { status: 'offline' };
     }
 
     return data.authenticated
       ? { status: 'authenticated' }
       : { status: 'unauthenticated' };
   } catch {
-    return { status: 'unavailable' };
+    return { status: 'offline' };
   }
 }
 
@@ -83,6 +91,14 @@ export async function loginWithPasscode(
   passcode: string,
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<LoginResult> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      ok: false,
+      code: 'network_error',
+      message: 'تعذّر الاتصال بالخادم — تحقق من اتصال الإنترنت',
+    };
+  }
+
   try {
     const response = await fetchImpl('/api/auth/login', {
       method: 'POST',
@@ -124,8 +140,11 @@ export async function loginWithPasscode(
     if (response.status === 503) {
       return {
         ok: false,
-        code: 'unavailable',
-        message: 'المزامنة غير متاحة حالياً — يعمل التطبيق محلياً',
+        code: 'server_error',
+        message:
+          typeof data?.error === 'string'
+            ? data.error
+            : 'إعدادات المزامنة غير مكتملة على الخادم',
       };
     }
 
@@ -142,8 +161,8 @@ export async function loginWithPasscode(
   } catch {
     return {
       ok: false,
-      code: 'unavailable',
-      message: 'المزامنة غير متاحة حالياً — يعمل التطبيق محلياً',
+      code: 'network_error',
+      message: 'تعذّر الاتصال بالخادم — تحقق من اتصال الإنترنت',
     };
   }
 }

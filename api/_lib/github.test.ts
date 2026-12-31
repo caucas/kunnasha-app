@@ -274,4 +274,202 @@ describe('api/_lib/github', () => {
       fetchMock.mock.calls.some((call) => String(call[0]).endsWith('/git/trees')),
     ).toBe(false);
   });
+
+  it('treats DELETE as an idempotent no-op without calling /git/trees when ID is already absent', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const target = String(url);
+      const method = init?.method ?? 'GET';
+
+      if (method === 'GET' && target.endsWith('/git/ref/heads/main')) {
+        return jsonResponse({ object: { sha: 'head-idem-1' } });
+      }
+      if (method === 'GET' && target.endsWith('/git/commits/head-idem-1')) {
+        return jsonResponse({ tree: { sha: 'tree-idem-1' } });
+      }
+      if (method === 'GET' && target.includes('/contents/index.json')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { ETag: '"existing-etag"' },
+        });
+      }
+      throw new Error(`Should never mutate tree for absent ID: ${method} ${target}`);
+    });
+
+    const result = await commitFaidaChange(
+      (current) => ({
+        nextFawaid: current.filter((item) => item.id !== SAMPLE_FAIDA.id),
+        change: {
+          action: 'delete',
+          id: SAMPLE_FAIDA.id,
+          commitMessage: `Delete faida ${SAMPLE_FAIDA.id}`,
+        },
+      }),
+      { config: TEST_CONFIG, fetchImpl: fetchMock },
+    );
+
+    expect(result.commitSha).toBe('head-idem-1');
+    expect(result.etag).toBe('"existing-etag"');
+    expect(result.fawaid).toEqual([]);
+  });
+
+  it('self-heals DELETE when markdown file was manually removed and /git/trees returns 422 for sha: null', async () => {
+    let treeCalls = 0;
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const target = String(url);
+      const method = init?.method ?? 'GET';
+
+      if (method === 'GET' && target.endsWith('/git/ref/heads/main')) {
+        return jsonResponse({ object: { sha: 'head-heal-1' } });
+      }
+      if (method === 'GET' && target.endsWith('/git/commits/head-heal-1')) {
+        return jsonResponse({ tree: { sha: 'tree-heal-1' } });
+      }
+      if (method === 'GET' && target.includes('/contents/index.json')) {
+        return new Response(JSON.stringify([SAMPLE_FAIDA]), { status: 200 });
+      }
+      if (method === 'POST' && target.endsWith('/git/trees')) {
+        treeCalls += 1;
+        const parsed = JSON.parse(String(init?.body)) as {
+          tree: Array<{ path: string; sha?: null }>;
+        };
+        if (treeCalls === 1) {
+          expect(parsed.tree).toHaveLength(2);
+          return jsonResponse({ message: 'Path does not exist' }, 422);
+        }
+        expect(parsed.tree).toHaveLength(1);
+        expect(parsed.tree[0]?.path).toBe('index.json');
+        return jsonResponse({ sha: 'tree-heal-2' }, 201);
+      }
+      if (method === 'POST' && target.endsWith('/git/commits')) {
+        return jsonResponse({ sha: 'commit-heal-2' }, 201);
+      }
+      if (method === 'PATCH' && target.endsWith('/git/refs/heads/main')) {
+        return jsonResponse({ object: { sha: 'commit-heal-2' } });
+      }
+      throw new Error(`Unexpected request: ${method} ${target}`);
+    });
+
+    const result = await commitFaidaChange(
+      (current) => ({
+        nextFawaid: current.filter((item) => item.id !== SAMPLE_FAIDA.id),
+        change: {
+          action: 'delete',
+          id: SAMPLE_FAIDA.id,
+          commitMessage: `Delete faida ${SAMPLE_FAIDA.id}`,
+        },
+      }),
+      { config: TEST_CONFIG, fetchImpl: fetchMock },
+    );
+
+    expect(treeCalls).toBe(2);
+    expect(result.fawaid).toEqual([]);
+  });
+
+  it('throws 409 GitHubSyncError after exhausting all 422 conflict retries', async () => {
+    let patchCalls = 0;
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const target = String(url);
+      const method = init?.method ?? 'GET';
+
+      if (method === 'GET' && target.endsWith('/git/ref/heads/main')) {
+        return jsonResponse({ object: { sha: `head-${patchCalls}` } });
+      }
+      if (method === 'GET' && target.includes('/git/commits/head-')) {
+        return jsonResponse({ tree: { sha: `tree-${patchCalls}` } });
+      }
+      if (method === 'GET' && target.includes('/contents/index.json')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (method === 'POST' && target.endsWith('/git/trees')) {
+        return jsonResponse({ sha: `new-tree-${patchCalls}` }, 201);
+      }
+      if (method === 'POST' && target.endsWith('/git/commits')) {
+        return jsonResponse({ sha: `new-commit-${patchCalls}` }, 201);
+      }
+      if (method === 'PATCH' && target.endsWith('/git/refs/heads/main')) {
+        patchCalls += 1;
+        return jsonResponse({ message: 'Not fast forward' }, 422);
+      }
+      throw new Error(`Unexpected request: ${method} ${target}`);
+    });
+
+    await expect(
+      commitFaidaChange(
+        (current) => ({
+          nextFawaid: [SAMPLE_FAIDA, ...current],
+          change: {
+            action: 'upsert',
+            faida: SAMPLE_FAIDA,
+            commitMessage: 'Exhaust retries',
+          },
+        }),
+        { config: TEST_CONFIG, fetchImpl: fetchMock, maxRetries: 2 },
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(patchCalls).toBe(3);
+  });
+
+  it('throws 502 GitHubSyncError without leaking technical filenames on malformed index JSON', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('{not-valid-json', { status: 200 }));
+
+    await expect(
+      readIndex({ config: TEST_CONFIG, fetchImpl: fetchMock }),
+    ).rejects.toMatchObject({
+      status: 502,
+      message: 'تنسيق ملف الفهرس غير صالح',
+    });
+  });
+
+  it('encodes branch segments cleanly for slash-containing branch names', async () => {
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const target = String(url);
+      const method = init?.method ?? 'GET';
+      requestedUrls.push(`${method} ${target}`);
+
+      if (method === 'GET' && target.endsWith('/git/ref/heads/data/main')) {
+        return jsonResponse({ object: { sha: 'head-slash' } });
+      }
+      if (method === 'GET' && target.endsWith('/git/commits/head-slash')) {
+        return jsonResponse({ tree: { sha: 'tree-slash' } });
+      }
+      if (method === 'GET' && target.includes('/contents/index.json')) {
+        return new Response(null, { status: 404 });
+      }
+      if (method === 'POST' && target.endsWith('/git/trees')) {
+        return jsonResponse({ sha: 'tree-slash-2' }, 201);
+      }
+      if (method === 'POST' && target.endsWith('/git/commits')) {
+        return jsonResponse({ sha: 'commit-slash-2' }, 201);
+      }
+      if (method === 'PATCH' && target.endsWith('/git/refs/heads/data/main')) {
+        return jsonResponse({ object: { sha: 'commit-slash-2' } });
+      }
+      throw new Error(`Unexpected request: ${method} ${target}`);
+    });
+
+    await commitFaidaChange(
+      (current) => ({
+        nextFawaid: [SAMPLE_FAIDA, ...current],
+        change: {
+          action: 'upsert',
+          faida: SAMPLE_FAIDA,
+          commitMessage: 'Slash branch test',
+        },
+      }),
+      {
+        config: { ...TEST_CONFIG, branch: 'data/main' },
+        fetchImpl: fetchMock,
+      },
+    );
+
+    expect(requestedUrls.some((u) => u.includes('/git/ref/heads/data/main'))).toBe(true);
+    expect(requestedUrls.some((u) => u.includes('/git/refs/heads/data/main'))).toBe(true);
+  });
 });

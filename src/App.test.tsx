@@ -14,7 +14,7 @@ async function renderLoadedApp() {
   return result;
 }
 
-describe('كُنّاشة الفوائد — Stage 2 App Integration', () => {
+describe('كُنّاشة الفوائد — App Integration', () => {
   it('loads seeded IndexedDB data and switches across all 3 tabs', async () => {
     const user = userEvent.setup();
     await renderLoadedApp();
@@ -444,7 +444,7 @@ describe('كُنّاشة الفوائد — Stage 2 App Integration', () => {
       // Header sync button reflects 1 pending item
       await waitFor(() => {
         expect(
-          screen.getByRole('button', { name: /١ تغييرات بانتظار الرفع/ }),
+          screen.getByRole('button', { name: /تغيير واحد بانتظار الرفع/ }),
         ).toBeInTheDocument();
       });
 

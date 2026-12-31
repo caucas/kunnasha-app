@@ -3,8 +3,24 @@ import { isValidFaidaId, type Faida } from './faida.js';
 import { serializeFaidaToMarkdown } from './markdown.js';
 
 const GITHUB_API_BASE = 'https://api.github.com';
-const REPO_SLUG_RE = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
+const REPO_SEGMENT_RE = /^(?!\.{1,2}$)[a-zA-Z0-9_.-]+$/;
 const DEFAULT_MAX_CONFLICT_RETRIES = 3;
+
+function isValidRepoSlug(repo: string): boolean {
+  const parts = repo.split('/');
+  return (
+    parts.length === 2 &&
+    REPO_SEGMENT_RE.test(parts[0] ?? '') &&
+    REPO_SEGMENT_RE.test(parts[1] ?? '')
+  );
+}
+
+function encodeBranchRef(branch: string): string {
+  return branch
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+}
 
 export interface GitHubConfig {
   token: string;
@@ -56,7 +72,7 @@ export function getGitHubConfigFromEnv(): GitHubConfig {
     throw new GitHubSyncError(503, 'إعدادات مستودع GitHub غير مكتملة على الخادم');
   }
 
-  if (!REPO_SLUG_RE.test(repo)) {
+  if (!isValidRepoSlug(repo)) {
     throw new GitHubSyncError(500, 'اسم مستودع البيانات غير صالح');
   }
 
@@ -92,7 +108,12 @@ function parseIndexPayload(rawText: string): Faida[] {
     return [];
   }
 
-  const parsed = JSON.parse(rawText) as unknown;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText) as unknown;
+  } catch {
+    throw new GitHubSyncError(502, 'تنسيق ملف الفهرس غير صالح');
+  }
 
   if (Array.isArray(parsed)) {
     return parsed as Faida[];
@@ -109,7 +130,7 @@ function parseIndexPayload(rawText: string): Faida[] {
     }
   }
 
-  throw new GitHubSyncError(502, 'تنسيق ملف الفهرس index.json غير صالح');
+  throw new GitHubSyncError(502, 'تنسيق ملف الفهرس غير صالح');
 }
 
 function sortFawaidCanonical(fawaid: readonly Faida[]): Faida[] {
@@ -198,9 +219,11 @@ export async function commitFaidaChange(
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const maxRetries = options.maxRetries ?? DEFAULT_MAX_CONFLICT_RETRIES;
 
+  const encodedBranch = encodeBranchRef(config.branch);
+
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     // 1. Read branch ref -> headSha
-    const refUrl = `${GITHUB_API_BASE}/repos/${config.repo}/git/ref/heads/${encodeURIComponent(config.branch)}`;
+    const refUrl = `${GITHUB_API_BASE}/repos/${config.repo}/git/ref/heads/${encodedBranch}`;
     const refRes = await fetchImpl(refUrl, {
       method: 'GET',
       headers: buildHeaders(config.token),
@@ -251,17 +274,35 @@ export async function commitFaidaChange(
         ? assertValidFaidaId(change.faida.id)
         : assertValidFaidaId(change.id);
 
+    // Idempotent DELETE: if the target ID is already absent from index.json,
+    // never send `{ sha: null }` for a non-existent path to GitHub's Git Trees API.
+    if (
+      change.action === 'delete' &&
+      !currentFawaid.some((item) => item.id === targetId)
+    ) {
+      const sortedCurrent = sortFawaidCanonical(currentFawaid);
+      const currentContent = `${JSON.stringify(sortedCurrent, null, 2)}\n`;
+      return {
+        commitSha: headSha,
+        etag: indexRead.etag ?? computeGitBlobEtag(currentContent),
+        fawaid: sortedCurrent,
+        change,
+      };
+    }
+
     const sortedNext = sortFawaidCanonical(nextFawaid);
     const indexContent = `${JSON.stringify(sortedNext, null, 2)}\n`;
     const mdPath = `fawaid/${targetId}.md`;
 
+    const indexTreeEntry: GitTreeEntry = {
+      path: 'index.json',
+      mode: '100644',
+      type: 'blob',
+      content: indexContent,
+    };
+
     const treeEntries: GitTreeEntry[] = [
-      {
-        path: 'index.json',
-        mode: '100644',
-        type: 'blob',
-        content: indexContent,
-      },
+      indexTreeEntry,
       change.action === 'upsert'
         ? {
             path: mdPath,
@@ -279,7 +320,7 @@ export async function commitFaidaChange(
 
     // 5. Create atomic tree
     const treeUrl = `${GITHUB_API_BASE}/repos/${config.repo}/git/trees`;
-    const treeRes = await fetchImpl(treeUrl, {
+    let treeRes = await fetchImpl(treeUrl, {
       method: 'POST',
       headers: buildHeaders(config.token, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
@@ -287,6 +328,19 @@ export async function commitFaidaChange(
         tree: treeEntries,
       }),
     });
+
+    // If a markdown file was manually removed from the repo while still listed in
+    // index.json, GitHub returns 422 for `sha: null`. Heal by updating index.json alone.
+    if (change.action === 'delete' && treeRes.status === 422) {
+      treeRes = await fetchImpl(treeUrl, {
+        method: 'POST',
+        headers: buildHeaders(config.token, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          base_tree: baseTreeSha,
+          tree: [indexTreeEntry],
+        }),
+      });
+    }
 
     if (!treeRes.ok) {
       throw new GitHubSyncError(502, 'تعذّر إنشاء شجرة الملفات على GitHub');
@@ -321,7 +375,7 @@ export async function commitFaidaChange(
     }
 
     // 7. Update branch ref (fast-forward only, retry on 422 ref conflict)
-    const updateRefUrl = `${GITHUB_API_BASE}/repos/${config.repo}/git/refs/heads/${encodeURIComponent(config.branch)}`;
+    const updateRefUrl = `${GITHUB_API_BASE}/repos/${config.repo}/git/refs/heads/${encodedBranch}`;
     const updateRefRes = await fetchImpl(updateRefUrl, {
       method: 'PATCH',
       headers: buildHeaders(config.token, { 'Content-Type': 'application/json' }),

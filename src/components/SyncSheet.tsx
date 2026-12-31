@@ -18,7 +18,11 @@ import { useScrollLock } from '../hooks/useScrollLock';
 import type { SyncMode } from '../hooks/useSync';
 import type { Faida } from '../types/faida';
 import type { LoginResult } from '../utils/apiClient';
-import { formatArabicDateTime, formatFaidaCount } from '../utils/formatters';
+import {
+  formatArabicDateTime,
+  formatFaidaCount,
+  formatPendingChangesCount,
+} from '../utils/formatters';
 
 interface SyncSheetProps {
   isOpen: boolean;
@@ -32,6 +36,7 @@ interface SyncSheetProps {
   onLogin: (passcode: string) => Promise<LoginResult>;
   onLogout: () => Promise<void>;
   onSyncNow: () => Promise<void>;
+  onRefreshSession: () => Promise<void>;
   onUploadLocalNotes: () => Promise<void>;
   onClose: () => void;
 }
@@ -49,6 +54,7 @@ function SyncDialog({
   onLogin,
   onLogout,
   onSyncNow,
+  onRefreshSession,
   onUploadLocalNotes,
   onClose,
 }: SyncDialogProps) {
@@ -59,6 +65,16 @@ function SyncDialog({
   const [loginError, setLoginError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
+
+  // Re-probe session when opening the sheet if not authenticated and online
+  // (e.g., recovering after starting the app offline on production)
+  useEffect(() => {
+    if (mode !== 'authenticated' && isOnline) {
+      void onRefreshSession();
+    }
+    // Intentionally triggered once on sheet open
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -73,8 +89,7 @@ function SyncDialog({
 
   const handleLoginSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const trimmed = passcode.trim();
-    if (!trimmed) {
+    if (!passcode) {
       setLoginError('يرجى إدخال رمز الدخول');
       return;
     }
@@ -82,7 +97,7 @@ function SyncDialog({
     setIsSubmitting(true);
     setLoginError(null);
     try {
-      const result = await onLogin(trimmed);
+      const result = await onLogin(passcode);
       if (result.ok) {
         setPasscode('');
       } else {
@@ -151,7 +166,7 @@ function SyncDialog({
           </button>
         </div>
 
-        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-5 pb-safe">
+        <div className="flex-1 space-y-4 overflow-y-auto px-5 pt-5 pb-safe">
           {mode === 'authenticated' ? (
             <div className="space-y-4 pb-3">
               <div className="rounded-2xl border border-line bg-subtle/60 p-4 space-y-3">
@@ -188,7 +203,7 @@ function SyncDialog({
                         <span>تغييرات في قائمة الانتظار:</span>
                       </dt>
                       <dd className="font-semibold">
-                        {formatFaidaCount(pendingCount)}
+                        {formatPendingChangesCount(pendingCount)}
                       </dd>
                     </div>
                   )}
@@ -208,17 +223,17 @@ function SyncDialog({
               {customLocalNotes.length > 0 && (
                 <div className="rounded-2xl border border-bronze/35 bg-bronze-soft/70 p-4 space-y-2.5">
                   <p className="text-xs leading-relaxed text-ink">
-                    المستودع السحابي فارغ حالياً ولديك{' '}
+                    لديك{' '}
                     <span className="font-semibold">
                       {formatFaidaCount(customLocalNotes.length)}
                     </span>{' '}
-                    محلية قمت بإنشائها. يمكنك رفعها الآن إلى GitHub.
+                    محلية لم تُرفع إلى السحابة بعد. يمكنك رفعها الآن إلى GitHub.
                   </p>
                   <button
                     type="button"
                     onClick={() => void onUploadLocalNotes()}
                     disabled={isSyncing}
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-bronze px-3.5 py-2 text-xs font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-60"
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-bronze px-3.5 py-2 text-xs font-semibold text-bronze-ink transition-opacity hover:opacity-90 disabled:opacity-60"
                   >
                     <Upload className="h-4 w-4" aria-hidden="true" />
                     <span>رفع الملاحظات المحلية</span>
@@ -246,7 +261,10 @@ function SyncDialog({
                   disabled={isLoggingOut || isSyncing}
                   className="inline-flex w-full items-center justify-center gap-2 rounded-2xl border border-line bg-subtle/70 px-4 py-2.5 text-sm font-semibold text-ink transition-colors hover:bg-subtle disabled:opacity-60"
                 >
-                  <LogOut className="h-4 w-4 text-muted" aria-hidden="true" />
+                  <LogOut
+                    className="h-4 w-4 scale-x-[-1] text-muted"
+                    aria-hidden="true"
+                  />
                   <span>{isLoggingOut ? 'جارٍ تسجيل الخروج...' : 'تسجيل الخروج'}</span>
                 </button>
               </div>
@@ -265,6 +283,23 @@ function SyncDialog({
                     </p>
                     <p className="mt-1">
                       تُحفظ جميع فوائدك بأمان في المتصفح، وتتفعّل المزامنة السحابية عند النشر على الخادم.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {mode === 'offline' && (
+                <div className="flex items-start gap-2.5 rounded-2xl border border-bronze/35 bg-bronze-soft/70 p-3.5 text-xs leading-relaxed text-muted">
+                  <WifiOff
+                    className="mt-0.5 h-4 w-4 shrink-0 text-bronze"
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <p className="font-semibold text-ink">
+                      تعذّر الاتصال بالخادم حالياً
+                    </p>
+                    <p className="mt-1">
+                      تحقّق من اتصال الإنترنت ثم جرّب تسجيل الدخول مجدداً — فوائدك محفوظة محلياً بأمان.
                     </p>
                   </div>
                 </div>

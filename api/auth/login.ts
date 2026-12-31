@@ -7,7 +7,19 @@ import {
   verifyPasscode,
 } from '../_lib/auth.js';
 
-export default function handler(req: VercelRequest, res: VercelResponse): void {
+export const FAILED_LOGIN_DELAY_MS = 300;
+const MAX_PASSCODE_LENGTH = 512;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+export default async function handler(
+  req: VercelRequest,
+  res: VercelResponse,
+): Promise<void> {
   res.setHeader('Cache-Control', 'no-store');
 
   if (req.method !== 'POST') {
@@ -30,7 +42,12 @@ export default function handler(req: VercelRequest, res: VercelResponse): void {
   const body = parseJsonBody(req.body);
   const passcode = typeof body?.passcode === 'string' ? body.passcode : '';
 
-  if (!passcode || !verifyPasscode(passcode, expectedPasscode)) {
+  if (
+    !passcode ||
+    passcode.length > MAX_PASSCODE_LENGTH ||
+    !verifyPasscode(passcode, expectedPasscode)
+  ) {
+    await delay(FAILED_LOGIN_DELAY_MS);
     res.status(401).json({
       authenticated: false,
       error: 'رمز الدخول غير صحيح',

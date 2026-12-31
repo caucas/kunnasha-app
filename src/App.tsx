@@ -216,6 +216,7 @@ export function App({ referenceDate }: AppProps) {
         onLogin={sync.login}
         onLogout={sync.logout}
         onSyncNow={sync.syncNow}
+        onRefreshSession={sync.refreshSession}
         onUploadLocalNotes={sync.uploadLocalNotes}
         onClose={() => setIsSyncOpen(false)}
       />

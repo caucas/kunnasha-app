@@ -23,6 +23,7 @@
 
   --bronze: #96642a;
   --bronze-soft: #f7efe2;
+  --bronze-ink: #ffffff;
 
   --bg-highlight: #fde68a;
   --text-highlight: #1c1917;
@@ -60,6 +61,7 @@
 
   --bronze: #d4a158;
   --bronze-soft: #2b2419;
+  --bronze-ink: #1c140a;
 
   --bg-highlight: rgba(212, 161, 88, 0.34);
   --text-highlight: #fff8eb;
@@ -99,6 +101,7 @@
 
   --color-bronze: var(--bronze);
   --color-bronze-soft: var(--bronze-soft);
+  --color-bronze-ink: var(--bronze-ink);
 
   --color-danger: var(--danger);
   --color-danger-hover: var(--danger-hover);
