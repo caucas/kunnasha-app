@@ -3,6 +3,7 @@ import type { Faida } from '../types/faida';
 import {
   ApiError,
   checkSession,
+  extractFawaidWithAI,
   fetchCloudSync,
   loginWithPasscode,
   logoutSession,
@@ -204,5 +205,159 @@ describe('src/utils/apiClient', () => {
 
     const failingLogout = vi.fn<typeof fetch>().mockRejectedValue(new Error('offline'));
     await expect(logoutSession(failingLogout)).resolves.toBeUndefined();
+  });
+
+  it('handles extractFawaidWithAI across 200, 401, 413, 429, unavailable, 5xx, and offline states', async () => {
+    const okFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          drafts: [
+            {
+              title: 'ضابطٌ صرفيٌّ',
+              content: 'الميزانُ الصَّرفيُّ فَعَلَ.',
+              category: 'صرف',
+              tags: ['صرف'],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'الميزان الصرفي فعل' }, okFetch),
+    ).toEqual({
+      ok: true,
+      drafts: [
+        {
+          title: 'ضابطٌ صرفيٌّ',
+          content: 'الميزانُ الصَّرفيُّ فَعَلَ.',
+          category: 'صرف',
+          tags: ['صرف'],
+        },
+      ],
+    });
+
+    const unauthFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ error: 'غير مصرح' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'نص' }, unauthFetch),
+    ).toMatchObject({ ok: false, code: 'unauthorized' });
+
+    const tooLargeFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ error: 'حجم الصورة يتجاوز الحد' }), {
+        status: 413,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'نص' }, tooLargeFetch),
+    ).toMatchObject({ ok: false, code: 'payload_too_large' });
+
+    const rateLimitFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ error: 'تم تجاوز الحد' }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'نص' }, rateLimitFetch),
+    ).toMatchObject({ ok: false, code: 'rate_limited' });
+
+    const localFallbackFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ available: false }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'نص' }, localFallbackFetch),
+    ).toMatchObject({ ok: false, code: 'unavailable' });
+
+    const serverErrorFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ error: 'فشل الخادم' }), {
+        status: 502,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'نص' }, serverErrorFetch),
+    ).toMatchObject({ ok: false, code: 'server_error' });
+
+    const missingKey503Fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: 'خدمة الاستخراج بالذكاء الاصطناعي غير مفعّلة على الخادم',
+        }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'نص' }, missingKey503Fetch),
+    ).toEqual({
+      ok: false,
+      code: 'server_error',
+      message: 'خدمة الاستخراج بالذكاء الاصطناعي غير مفعّلة على الخادم',
+    });
+
+    const nonJsonTimeout504 = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response('FUNCTION_INVOCATION_TIMEOUT', {
+        status: 504,
+        headers: { 'Content-Type': 'text/plain' },
+      }),
+    );
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'نص' }, nonJsonTimeout504),
+    ).toMatchObject({ ok: false, code: 'server_error' });
+
+    const nonJsonGateway502 = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response('<html>502 Bad Gateway</html>', {
+        status: 502,
+        headers: { 'Content-Type': 'text/html' },
+      }),
+    );
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'نص' }, nonJsonGateway502),
+    ).toMatchObject({ ok: false, code: 'server_error' });
+
+    const nonJsonTooLarge413 = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response('FUNCTION_PAYLOAD_TOO_LARGE', {
+        status: 413,
+        headers: { 'Content-Type': 'text/plain' },
+      }),
+    );
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'نص' }, nonJsonTooLarge413),
+    ).toMatchObject({ ok: false, code: 'payload_too_large' });
+
+    const oversizedClientFetch = vi.fn<typeof fetch>();
+    expect(
+      await extractFawaidWithAI(
+        {
+          mode: 'image',
+          mimeType: 'image/jpeg',
+          imageBase64: 'A'.repeat(4_000_010),
+        },
+        oversizedClientFetch,
+      ),
+    ).toMatchObject({ ok: false, code: 'payload_too_large' });
+    expect(oversizedClientFetch).not.toHaveBeenCalled();
+
+    const networkErrorFetch = vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(new TypeError('Failed to fetch'));
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'نص' }, networkErrorFetch),
+    ).toMatchObject({ ok: false, code: 'offline' });
+
+    setOnline(false);
+    const shouldNotFetch = vi.fn<typeof fetch>();
+    expect(
+      await extractFawaidWithAI({ mode: 'text', text: 'نص' }, shouldNotFetch),
+    ).toMatchObject({ ok: false, code: 'offline' });
+    expect(shouldNotFetch).not.toHaveBeenCalled();
   });
 });

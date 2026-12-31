@@ -1,4 +1,4 @@
-import type { Faida } from '../types/faida';
+import type { Category, Faida } from '../types/faida';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -27,6 +27,50 @@ export type LoginResult =
 export type CloudSyncResult =
   | { notModified: true; etag: string | null }
   | { notModified: false; fawaid: Faida[]; etag: string | null; syncedAt: string };
+
+export interface ExtractSourceHint {
+  book?: string;
+  author?: string;
+  sourceRef?: string;
+}
+
+export type ExtractRequestPayload =
+  | {
+      mode: 'image';
+      imageBase64: string;
+      mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+      sourceHint?: ExtractSourceHint;
+    }
+  | {
+      mode: 'text';
+      text: string;
+      sourceHint?: ExtractSourceHint;
+    };
+
+export interface ExtractedFaidaDraft {
+  title: string;
+  content: string;
+  category: Category;
+  book?: string;
+  author?: string;
+  sourceRef?: string;
+  tags: string[];
+  comment?: string;
+}
+
+export type ExtractFawaidResult =
+  | { ok: true; drafts: ExtractedFaidaDraft[]; warning?: string }
+  | {
+      ok: false;
+      code:
+        | 'unauthorized'
+        | 'payload_too_large'
+        | 'rate_limited'
+        | 'unavailable'
+        | 'offline'
+        | 'server_error';
+      message: string;
+    };
 
 function isJsonResponse(response: Response): boolean {
   const contentType = response.headers.get('content-type') ?? '';
@@ -345,5 +389,160 @@ export async function pushDeleteFaida(
       typeof data.etag === 'string'
         ? data.etag
         : response.headers.get('etag'),
+  };
+}
+
+export const MAX_CLIENT_EXTRACT_BODY_BYTES = 4_000_000;
+
+function measureUtf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  return text.length;
+}
+
+export async function extractFawaidWithAI(
+  payload: ExtractRequestPayload,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<ExtractFawaidResult> {
+  const serializedBody = JSON.stringify(payload);
+  if (measureUtf8ByteLength(serializedBody) > MAX_CLIENT_EXTRACT_BODY_BYTES) {
+    return {
+      ok: false,
+      code: 'payload_too_large',
+      message: 'حجم الطلب يتجاوز الحد المسموح — يرجى اختيار صورة أصغر أو تقصير النص',
+    };
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      ok: false,
+      code: 'offline',
+      message: 'لا يوجد اتصال بالإنترنت — يتطلب الاستخراج بالذكاء الاصطناعي اتصالاً بالشبكة',
+    };
+  }
+
+  let response: Response;
+  try {
+    response = await fetchImpl('/api/extract', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: serializedBody,
+    });
+  } catch {
+    return {
+      ok: false,
+      code: 'offline',
+      message: 'تعذّر الاتصال بالخادم — تحقق من اتصال الإنترنت',
+    };
+  }
+
+  const data = await readJsonSafely(response);
+
+  // Check explicit HTTP error statuses BEFORE non-JSON fallback so Vercel edge
+  // responses (e.g. plain-text 413/502/503/504) are never masked as local preview.
+  if (response.status === 401) {
+    return {
+      ok: false,
+      code: 'unauthorized',
+      message:
+        typeof data?.error === 'string'
+          ? data.error
+          : 'انتهت الجلسة — يرجى تسجيل الدخول من «المزامنة والحساب»',
+    };
+  }
+
+  if (response.status === 413) {
+    return {
+      ok: false,
+      code: 'payload_too_large',
+      message:
+        typeof data?.error === 'string'
+          ? data.error
+          : 'حجم الصورة أو النص يتجاوز الحد المسموح',
+    };
+  }
+
+  if (response.status === 429) {
+    return {
+      ok: false,
+      code: 'rate_limited',
+      message:
+        typeof data?.error === 'string'
+          ? data.error
+          : 'تم تجاوز حد طلبات الذكاء الاصطناعي حالياً — يرجى المحاولة بعد قليل',
+    };
+  }
+
+  if (response.status === 503) {
+    return {
+      ok: false,
+      code: 'server_error',
+      message:
+        typeof data?.error === 'string'
+          ? data.error
+          : 'خدمة الاستخراج بالذكاء الاصطناعي غير مفعّلة على الخادم',
+    };
+  }
+
+  if (response.status === 504) {
+    return {
+      ok: false,
+      code: 'server_error',
+      message:
+        typeof data?.error === 'string'
+          ? data.error
+          : 'انتهت مهلة الاستجابة من خدمة الذكاء الاصطناعي — يرجى المحاولة مجدداً',
+    };
+  }
+
+  if (response.status >= 500) {
+    return {
+      ok: false,
+      code: 'server_error',
+      message:
+        typeof data?.error === 'string'
+          ? data.error
+          : 'تعذّر تحليل المحتوى عبر خدمة الذكاء الاصطناعي — يرجى المحاولة مجدداً',
+    };
+  }
+
+  if (response.status === 404 || response.status === 405 || !isJsonResponse(response)) {
+    return {
+      ok: false,
+      code: 'unavailable',
+      message: 'خدمة الاستخراج بالذكاء الاصطناعي غير متاحة حالياً',
+    };
+  }
+
+  if (data?.available === false) {
+    return {
+      ok: false,
+      code: 'unavailable',
+      message: 'خدمة الاستخراج بالذكاء الاصطناعي غير متاحة حالياً — يعمل التطبيق محلياً',
+    };
+  }
+
+  if (!response.ok || !data || !Array.isArray(data.drafts)) {
+    return {
+      ok: false,
+      code: 'server_error',
+      message:
+        typeof data?.error === 'string'
+          ? data.error
+          : 'تعذّر تحليل المحتوى عبر خدمة الذكاء الاصطناعي — يرجى المحاولة مجدداً',
+    };
+  }
+
+  return {
+    ok: true,
+    drafts: data.drafts as ExtractedFaidaDraft[],
+    ...(typeof data.warning === 'string' && data.warning.trim()
+      ? { warning: data.warning.trim() }
+      : {}),
   };
 }

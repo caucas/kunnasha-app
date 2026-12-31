@@ -1,0 +1,609 @@
+import { GoogleGenAI, Type, type Schema } from '@google/genai';
+import {
+  CATEGORIES,
+  isValidCategory,
+  MAX_COMMENT_LENGTH,
+  MAX_CONTENT_LENGTH,
+  MAX_META_FIELD_LENGTH,
+  MAX_TAG_LENGTH,
+  MAX_TITLE_LENGTH,
+  type Category,
+} from './faida.js';
+
+export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+export const GEMINI_REQUEST_TIMEOUT_MS = 50_000;
+export const MAX_IMAGE_BASE64_BYTES = 4_000_000;
+export const MAX_EXTRACT_TEXT_LENGTH = 20_000;
+export const MAX_EXTRACTED_DRAFTS = 5;
+export const MAX_DRAFT_TAGS = 5;
+export const MAX_WARNING_LENGTH = 500;
+
+export const ALLOWED_IMAGE_MIME_TYPES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+] as const;
+
+export type ExtractImageMimeType = (typeof ALLOWED_IMAGE_MIME_TYPES)[number];
+
+export interface ExtractSourceHint {
+  book?: string;
+  author?: string;
+  sourceRef?: string;
+}
+
+export interface ValidatedImageExtractRequest {
+  mode: 'image';
+  imageBase64: string;
+  mimeType: ExtractImageMimeType;
+  sourceHint?: ExtractSourceHint;
+}
+
+export interface ValidatedTextExtractRequest {
+  mode: 'text';
+  text: string;
+  sourceHint?: ExtractSourceHint;
+}
+
+export type ValidatedExtractRequest =
+  | ValidatedImageExtractRequest
+  | ValidatedTextExtractRequest;
+
+export interface ExtractedFaidaDraft {
+  title: string;
+  content: string;
+  category: Category;
+  book?: string;
+  author?: string;
+  sourceRef?: string;
+  tags: string[];
+  comment?: string;
+}
+
+export interface ExtractResult {
+  drafts: ExtractedFaidaDraft[];
+  warning?: string;
+}
+
+export interface GeminiGenerateContentParams {
+  model: string;
+  contents: Array<
+    | { text: string }
+    | { inlineData: { mimeType: ExtractImageMimeType; data: string } }
+  >;
+  config: {
+    systemInstruction: string;
+    responseMimeType: 'application/json';
+    responseSchema: Schema;
+    temperature?: number;
+    thinkingConfig?: {
+      thinkingBudget: number;
+    };
+    abortSignal?: AbortSignal;
+    httpOptions?: {
+      timeout: number;
+    };
+  };
+}
+
+export interface GeminiClientLike {
+  models: {
+    generateContent: (
+      params: GeminiGenerateContentParams,
+    ) => Promise<{ text?: string | null }>;
+  };
+}
+
+export class ExtractError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ExtractError';
+    this.status = status;
+  }
+}
+
+const DATA_URL_PREFIX_RE = /^data:[a-zA-Z0-9/+.-]+;base64,/i;
+const BASE64_BODY_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+export const EXTRACTION_RESPONSE_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    drafts: {
+      type: Type.ARRAY,
+      maxItems: String(MAX_EXTRACTED_DRAFTS),
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          title: {
+            type: Type.STRING,
+            description: 'عنوان عربي موجز ودقيق للفائدة.',
+          },
+          content: {
+            type: Type.STRING,
+            description:
+              'النص العربي الدقيق للفائدة مع المحافظة على التشكيل المهم للقراءة والمعنى دون اختلاق.',
+          },
+          category: {
+            type: Type.STRING,
+            enum: [...CATEGORIES],
+            description: 'القسم العلمي الأنسب من القائمة المحددة فقط.',
+          },
+          book: {
+            type: Type.STRING,
+            nullable: true,
+            description: 'اسم الكتاب أو المصدر إن وُجد.',
+          },
+          author: {
+            type: Type.STRING,
+            nullable: true,
+            description: 'اسم المؤلف أو الشيخ إن وُجد.',
+          },
+          sourceRef: {
+            type: Type.STRING,
+            nullable: true,
+            description: 'الجزء أو الصفحة أو رقم الدرس (مثل: ج ٢ ص ٤٥) إن وُجد.',
+          },
+          tags: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'من ١ إلى ٥ وسوم عربية نظيفة بدون علامة #.',
+          },
+          comment: {
+            type: Type.STRING,
+            nullable: true,
+            description: 'تعليق أو ملخص إيضاحي اختياري فقط إن ورد في النص تعليق واضح.',
+          },
+        },
+        required: ['title', 'content', 'category', 'tags'],
+      },
+    },
+    warning: {
+      type: Type.STRING,
+      nullable: true,
+      description: 'تنبيه عربي واضح فقط إذا كانت الصورة غير مقروءة أو لم يوجد نص صالح.',
+    },
+  },
+  required: ['drafts'],
+};
+
+export const EXTRACTION_SYSTEM_INSTRUCTION = `أنت مساعد علمي متخصص في استخراج الفوائد العلمية العربية لتطبيق «كُنّاشة الفوائد».
+
+التعليمات الصارمة:
+1. استخرج النص العربي الدقيق للفائدة من الصورة أو النص المُعطى دون اختلاق أو زيادة اقتباسات غير موجودة في الأصل.
+2. حافظ على علامات التشكيل الموجودة، وأعد ضبط التشكيل الأساسي المهم للقراءة وفهم المعنى فقط (خاصة في مسائل النحو والصرف واللغة والشواهد والألفاظ المشكلة).
+3. إذا احتوت الصفحة أو النص على فكرة علمية واحدة فاستخرج مسودة واحدة (1). وإذا احتوت على عدة فوائد مستقلة فافصلها في مسودات متعددة بحد أقصى 5 مسودات.
+4. اختر حقل category حصراً من القائمة المغلقة: ${CATEGORIES.join('، ')}.
+5. أنشئ من 1 إلى 5 وسوم عربية دقيقة في tags بدون علامة # (مثل: الإعراب، الصلاة، أصول الفقه).
+6. إذا قدّم المستخدم تلميحاً للمصدر (sourceHint: الكتاب أو المؤلف أو الصفحة) فاعتبره المصدر الأساسي المعتمد، ما لم يظهر في الصفحة نفسها تفصيل أدق (مثل رقم صفحة أو جزء محدد).
+7. إذا كانت الصورة غير واضحة أو غير مقروءة أو لا تحتوي على نص علمي قابل للاستخراج، فأعد drafts كمصفوفة فارغة [] مع توضيح السبب بعبارة عربية مختصرة في warning.
+8. أعد جميع النصوص باللغة العربية الفصحى الواضحة ووفق مخطط JSON المحدد فقط.`;
+
+function isAllowedImageMimeType(value: unknown): value is ExtractImageMimeType {
+  return (
+    typeof value === 'string' &&
+    (ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(value)
+  );
+}
+
+function cleanBoundedOptional(
+  value: unknown,
+  maxLength: number,
+): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  return trimmed.slice(0, maxLength).trim() || undefined;
+}
+
+function parseSourceHint(raw: unknown): ExtractSourceHint | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const book = cleanBoundedOptional(obj.book, MAX_META_FIELD_LENGTH);
+  const author = cleanBoundedOptional(obj.author, MAX_META_FIELD_LENGTH);
+  const sourceRef = cleanBoundedOptional(obj.sourceRef, MAX_META_FIELD_LENGTH);
+
+  if (!book && !author && !sourceRef) {
+    return undefined;
+  }
+
+  return {
+    ...(book ? { book } : {}),
+    ...(author ? { author } : {}),
+    ...(sourceRef ? { sourceRef } : {}),
+  };
+}
+
+export function validateExtractRequest(raw: unknown): ValidatedExtractRequest {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ExtractError(400, 'بيانات الطلب غير صالحة');
+  }
+
+  const record = raw as Record<string, unknown>;
+  const mode = record.mode;
+  const sourceHint = parseSourceHint(record.sourceHint);
+
+  if (mode === 'image') {
+    if (!isAllowedImageMimeType(record.mimeType)) {
+      throw new ExtractError(
+        400,
+        'نوع الصورة غير مدعوم — يُسمح فقط بصيغ JPEG وPNG وWebP',
+      );
+    }
+
+    if (typeof record.imageBase64 !== 'string') {
+      throw new ExtractError(400, 'بيانات الصورة مطلوبة');
+    }
+
+    const stripped = record.imageBase64
+      .trim()
+      .replace(DATA_URL_PREFIX_RE, '')
+      .replace(/\s+/g, '');
+
+    if (!stripped) {
+      throw new ExtractError(400, 'بيانات الصورة فارغة');
+    }
+
+    if (Buffer.byteLength(stripped, 'utf8') > MAX_IMAGE_BASE64_BYTES) {
+      throw new ExtractError(
+        413,
+        'حجم الصورة يتجاوز الحد المسموح (٤ ميغابايت) — يرجى تصغيرها والمحاولة مجدداً',
+      );
+    }
+
+    if (stripped.length % 4 !== 0 || !BASE64_BODY_RE.test(stripped)) {
+      throw new ExtractError(400, 'ترميز الصورة غير صالح');
+    }
+
+    return {
+      mode: 'image',
+      imageBase64: stripped,
+      mimeType: record.mimeType,
+      ...(sourceHint ? { sourceHint } : {}),
+    };
+  }
+
+  if (mode === 'text') {
+    if (typeof record.text !== 'string') {
+      throw new ExtractError(400, 'يرجى إدخال نص للاستخراج');
+    }
+
+    const trimmed = record.text.trim();
+    if (!trimmed) {
+      throw new ExtractError(400, 'يرجى إدخال نص للاستخراج');
+    }
+
+    if (trimmed.length > MAX_EXTRACT_TEXT_LENGTH) {
+      throw new ExtractError(
+        413,
+        'النص المُدخل طويل جداً — الحد الأقصى ٢٠٬٠٠٠ حرف',
+      );
+    }
+
+    return {
+      mode: 'text',
+      text: trimmed,
+      ...(sourceHint ? { sourceHint } : {}),
+    };
+  }
+
+  throw new ExtractError(400, 'وضع الاستخراج غير صالح');
+}
+
+function sanitizeDraftTags(rawTags: unknown): string[] {
+  if (!Array.isArray(rawTags)) {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const tags: string[] = [];
+
+  for (const raw of rawTags) {
+    if (typeof raw !== 'string') {
+      continue;
+    }
+    const cleaned = raw
+      .replace(/^#+/, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, MAX_TAG_LENGTH)
+      .trim();
+
+    if (cleaned && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      tags.push(cleaned);
+      if (tags.length >= MAX_DRAFT_TAGS) {
+        break;
+      }
+    }
+  }
+
+  return tags;
+}
+
+function stripCodeFences(rawText: string): string {
+  const trimmed = rawText.trim();
+  const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return match?.[1]?.trim() ?? trimmed;
+}
+
+export function sanitizeExtractResponse(
+  rawJsonText: string | null | undefined,
+  sourceHint?: ExtractSourceHint,
+): ExtractResult {
+  if (!rawJsonText || !rawJsonText.trim()) {
+    throw new ExtractError(
+      502,
+      'لم يُرجع الذكاء الاصطناعي استجابة صالحة — يرجى المحاولة مجدداً',
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripCodeFences(rawJsonText));
+  } catch {
+    throw new ExtractError(
+      502,
+      'تعذّرت قراءة استجابة الذكاء الاصطناعي — يرجى المحاولة مجدداً',
+    );
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new ExtractError(
+      502,
+      'تنسيق استجابة الذكاء الاصطناعي غير صالح — يرجى المحاولة مجدداً',
+    );
+  }
+
+  const record = parsed as Record<string, unknown>;
+  if (!Array.isArray(record.drafts)) {
+    throw new ExtractError(
+      502,
+      'تنسيق استجابة الذكاء الاصطناعي غير صالح — يرجى المحاولة مجدداً',
+    );
+  }
+
+  const rawDrafts = record.drafts;
+  const drafts: ExtractedFaidaDraft[] = [];
+
+  for (const item of rawDrafts) {
+    if (drafts.length >= MAX_EXTRACTED_DRAFTS) {
+      break;
+    }
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      continue;
+    }
+
+    const obj = item as Record<string, unknown>;
+    const title = cleanBoundedOptional(obj.title, MAX_TITLE_LENGTH);
+    const content = cleanBoundedOptional(obj.content, MAX_CONTENT_LENGTH);
+    if (!title || !content) {
+      continue;
+    }
+
+    const category: Category = isValidCategory(obj.category)
+      ? obj.category
+      : 'متفرقات';
+    const book =
+      cleanBoundedOptional(obj.book, MAX_META_FIELD_LENGTH) ?? sourceHint?.book;
+    const author =
+      cleanBoundedOptional(obj.author, MAX_META_FIELD_LENGTH) ?? sourceHint?.author;
+    const sourceRef =
+      cleanBoundedOptional(obj.sourceRef, MAX_META_FIELD_LENGTH) ??
+      sourceHint?.sourceRef;
+    const comment = cleanBoundedOptional(obj.comment, MAX_COMMENT_LENGTH);
+    const tags = sanitizeDraftTags(obj.tags);
+
+    const draft: ExtractedFaidaDraft = {
+      title,
+      content,
+      category,
+      tags,
+    };
+
+    if (book) {
+      draft.book = book;
+    }
+    if (author) {
+      draft.author = author;
+    }
+    if (sourceRef) {
+      draft.sourceRef = sourceRef;
+    }
+    if (comment) {
+      draft.comment = comment;
+    }
+
+    drafts.push(draft);
+  }
+
+  const warning = cleanBoundedOptional(record.warning, MAX_WARNING_LENGTH);
+
+  if (drafts.length === 0) {
+    if (rawDrafts.length > 0 && !warning) {
+      throw new ExtractError(
+        502,
+        'تنسيق استجابة الذكاء الاصطناعي غير صالح — يرجى المحاولة مجدداً',
+      );
+    }
+    return {
+      drafts: [],
+      warning:
+        warning ?? 'لم يتم العثور على نص فائدة واضح للاستخراج — يرجى التحقق من المحتوى.',
+    };
+  }
+
+  return warning ? { drafts, warning } : { drafts };
+}
+
+function buildSourceHintPrompt(sourceHint?: ExtractSourceHint): string {
+  if (!sourceHint) {
+    return '';
+  }
+
+  const lines: string[] = [];
+  if (sourceHint.book) {
+    lines.push(`- الكتاب: ${sourceHint.book}`);
+  }
+  if (sourceHint.author) {
+    lines.push(`- المؤلف: ${sourceHint.author}`);
+  }
+  if (sourceHint.sourceRef) {
+    lines.push(`- المرجع/الصفحة: ${sourceHint.sourceRef}`);
+  }
+
+  if (lines.length === 0) {
+    return '';
+  }
+
+  return `\n\nبيانات المصدر التي أدخلها المستخدم (اعتمدها ما لم يرد تفصيل أدق داخل النص/الصفحة):\n${lines.join('\n')}`;
+}
+
+function classifyUpstreamError(error: unknown): ExtractError {
+  if (error instanceof ExtractError) {
+    return error;
+  }
+
+  const errObj = error as
+    | { status?: number; code?: number | string; name?: string; message?: string }
+    | null
+    | undefined;
+  const status = typeof errObj?.status === 'number' ? errObj.status : undefined;
+  const code = errObj?.code;
+  const message = typeof errObj?.message === 'string' ? errObj.message : '';
+
+  if (
+    status === 429 ||
+    code === 429 ||
+    message.includes('429') ||
+    message.includes('RESOURCE_EXHAUSTED') ||
+    message.toLowerCase().includes('rate limit')
+  ) {
+    return new ExtractError(
+      429,
+      'تم تجاوز حد طلبات الذكاء الاصطناعي حالياً — يرجى المحاولة بعد قليل',
+    );
+  }
+
+  if (
+    status === 504 ||
+    status === 408 ||
+    errObj?.name === 'AbortError' ||
+    errObj?.name === 'TimeoutError' ||
+    message.includes('DEADLINE_EXCEEDED') ||
+    message.toLowerCase().includes('timeout')
+  ) {
+    return new ExtractError(
+      504,
+      'انتهت مهلة الاستجابة من خدمة الذكاء الاصطناعي — يرجى المحاولة مجدداً',
+    );
+  }
+
+  return new ExtractError(
+    502,
+    'تعذّر تحليل المحتوى عبر خدمة الذكاء الاصطناعي — يرجى المحاولة مجدداً',
+  );
+}
+
+export interface ExtractFawaidOptions {
+  apiKey?: string;
+  model?: string;
+  client?: GeminiClientLike;
+  timeoutMs?: number;
+}
+
+function isGemini25Model(model: string): boolean {
+  const normalized = model.trim().toLowerCase().replace(/^models\//, '');
+  return normalized.startsWith('gemini-2.5');
+}
+
+export async function extractFawaid(
+  input: ValidatedExtractRequest,
+  options: ExtractFawaidOptions = {},
+): Promise<ExtractResult> {
+  const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY?.trim() ?? '';
+  const model = options.model ?? (process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL);
+  const timeoutMs = options.timeoutMs ?? GEMINI_REQUEST_TIMEOUT_MS;
+
+  if (!options.client && !apiKey) {
+    throw new ExtractError(
+      503,
+      'خدمة الاستخراج بالذكاء الاصطناعي غير مفعّلة على الخادم',
+    );
+  }
+
+  const client: GeminiClientLike =
+    options.client ?? (new GoogleGenAI({ apiKey }) as unknown as GeminiClientLike);
+
+  const hintBlock = buildSourceHintPrompt(input.sourceHint);
+  const contents: GeminiGenerateContentParams['contents'] =
+    input.mode === 'image'
+      ? [
+          {
+            inlineData: {
+              mimeType: input.mimeType,
+              data: input.imageBase64,
+            },
+          },
+          {
+            text: `استخرج الفوائد العلمية من صورة هذه الصفحة بدقة وفق التعليمات.${hintBlock}`,
+          },
+        ]
+      : [
+          {
+            text: `استخرج الفوائد العلمية من النص التالي بدقة وفق التعليمات:${hintBlock}\n\n---\n${input.text}\n---`,
+          },
+        ];
+
+  const controller = new AbortController();
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(() => {
+      const timeoutError = new Error('DEADLINE_EXCEEDED');
+      timeoutError.name = 'TimeoutError';
+      controller.abort(timeoutError);
+      reject(timeoutError);
+    }, timeoutMs);
+  });
+
+  const generateConfig: GeminiGenerateContentParams['config'] = {
+    systemInstruction: EXTRACTION_SYSTEM_INSTRUCTION,
+    responseMimeType: 'application/json',
+    responseSchema: EXTRACTION_RESPONSE_SCHEMA,
+    temperature: 0.2,
+    abortSignal: controller.signal,
+    httpOptions: {
+      timeout: timeoutMs,
+    },
+    ...(isGemini25Model(model) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+  };
+
+  let response: { text?: string | null };
+  try {
+    const generatePromise = client.models.generateContent({
+      model,
+      contents,
+      config: generateConfig,
+    });
+    // Prevent unhandled rejection if timeout fires before generatePromise settles
+    generatePromise.catch(() => {});
+
+    response = await Promise.race([generatePromise, timeoutPromise]);
+  } catch (error) {
+    throw classifyUpstreamError(error);
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  return sanitizeExtractResponse(response.text, input.sourceHint);
+}

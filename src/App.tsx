@@ -35,7 +35,7 @@ export function App({ referenceDate }: AppProps) {
     toggleFaidaFavorite,
   } = useFawaid();
   const sync = useSync();
-  const { queueOperation } = sync;
+  const { queueOperation, queueManyOperations, markSessionExpired } = sync;
 
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [selectedFaidaState, setSelectedFaidaState] =
@@ -92,6 +92,51 @@ export function App({ referenceDate }: AppProps) {
       }
     },
     [addFaida, editFaida, queueOperation],
+  );
+
+  const handleSaveManyFawaid = useCallback(
+    async (
+      inputs: CreateFaidaInput[],
+      onItemSaved?: (index: number) => void,
+    ) => {
+      const createdBatch: Faida[] = [];
+      let primaryError: unknown = null;
+
+      try {
+        for (let index = 0; index < inputs.length; index += 1) {
+          const input = inputs[index];
+          if (!input) {
+            continue;
+          }
+          const created = await addFaida(input);
+          createdBatch.push(created);
+          onItemSaved?.(index);
+        }
+      } catch (err) {
+        primaryError = err;
+      }
+
+      if (createdBatch.length > 0) {
+        try {
+          await queueManyOperations(
+            createdBatch.map((created) => ({
+              op: 'create' as const,
+              faidaId: created.id,
+              payload: created,
+            })),
+          );
+        } catch (queueErr) {
+          if (!primaryError) {
+            throw queueErr;
+          }
+        }
+      }
+
+      if (primaryError) {
+        throw primaryError;
+      }
+    },
+    [addFaida, queueManyOperations],
   );
 
   const handleToggleFavorite = useCallback(
@@ -200,7 +245,12 @@ export function App({ referenceDate }: AppProps) {
         isOpen={isAddOpen}
         editingFaida={editingFaida}
         suggestions={suggestions}
+        syncMode={sync.mode}
+        suspendEscape={isSyncOpen}
+        onOpenSync={() => setIsSyncOpen(true)}
+        onSessionExpired={markSessionExpired}
         onSave={handleSaveFaida}
+        onSaveMany={handleSaveManyFawaid}
         onClose={handleCloseAddSheet}
       />
 
