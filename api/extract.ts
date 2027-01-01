@@ -3,8 +3,13 @@ import { parseJsonBody, requireAuth } from './_lib/auth.js';
 import {
   ExtractError,
   extractFawaid,
+  logExtractFailure,
   MAX_IMAGE_BASE64_BYTES,
+  resolveGeminiApiKey,
+  resolveGeminiModel,
+  sanitizeLogMessage,
   validateExtractRequest,
+  type ValidatedExtractRequest,
 } from './_lib/extract.js';
 import { isPayloadWithinSizeLimit } from './_lib/faida.js';
 
@@ -31,8 +36,16 @@ export default async function handler(
     return;
   }
 
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = resolveGeminiApiKey();
+  const model = resolveGeminiModel();
   if (!apiKey) {
+    logExtractFailure({
+      stage: 'sdk_call',
+      model,
+      status: 503,
+      code: 'MISSING_API_KEY',
+      message: 'GEMINI_API_KEY is missing or empty',
+    });
     res.status(503).json({
       error: 'خدمة الاستخراج بالذكاء الاصطناعي غير مفعّلة على الخادم',
     });
@@ -52,11 +65,12 @@ export default async function handler(
     return;
   }
 
+  let validated: ValidatedExtractRequest | undefined;
   try {
-    const validated = validateExtractRequest(body);
+    validated = validateExtractRequest(body);
     const result = await extractFawaid(validated, {
       apiKey,
-      model: process.env.GEMINI_MODEL?.trim() || undefined,
+      model,
     });
 
     res.status(200).json(result);
@@ -65,6 +79,29 @@ export default async function handler(
       res.status(err.status).json({ error: err.message });
       return;
     }
+
+    const sensitiveValues: string[] = [apiKey];
+    if (validated) {
+      sensitiveValues.push(
+        validated.mode === 'image' ? validated.imageBase64 : validated.text,
+      );
+    } else {
+      if (typeof body.text === 'string' && body.text.trim()) {
+        sensitiveValues.push(body.text);
+      }
+      if (typeof body.imageBase64 === 'string' && body.imageBase64.trim()) {
+        sensitiveValues.push(body.imageBase64);
+      }
+    }
+
+    const rawMessage = err instanceof Error ? err.message : 'Unexpected extraction error';
+    logExtractFailure({
+      stage: 'sdk_call',
+      model,
+      status: 502,
+      code: 'UNEXPECTED_ERROR',
+      message: sanitizeLogMessage(rawMessage, sensitiveValues),
+    });
 
     res.status(502).json({
       error: 'تعذّر تحليل المحتوى عبر خدمة الذكاء الاصطناعي — يرجى المحاولة مجدداً',

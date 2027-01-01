@@ -1,11 +1,16 @@
+import { strFromU8, unzipSync } from 'fflate';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { MOCK_FAWAID } from './data/mockFawaid';
 import { db, enqueueOutboxOperation } from './db/database';
-import { THEME_STORAGE_KEY } from './hooks/useTheme';
-import { CATEGORIES } from './types/faida';
+import {
+  THEME_COLOR_DARK,
+  THEME_COLOR_LIGHT,
+  THEME_STORAGE_KEY,
+} from './hooks/useTheme';
+import { CATEGORIES, type Faida } from './types/faida';
 
 const FIXED_TEST_DATE = new Date(2026, 11, 31, 10, 0, 0);
 
@@ -264,25 +269,37 @@ describe('كُنّاشة الفوائد — App Integration', () => {
     confirmSpy.mockRestore();
   });
 
-  it('toggles light/dark theme and persists preference in localStorage', async () => {
+  it('toggles light/dark theme, updates theme-color meta, and persists preference in localStorage', async () => {
     const user = userEvent.setup();
     const { unmount } = await renderLoadedApp();
 
     expect(document.documentElement.classList.contains('dark')).toBe(false);
+    expect(
+      document.querySelector('meta[name="theme-color"]')?.getAttribute('content'),
+    ).toBe(THEME_COLOR_LIGHT);
 
     await user.click(screen.getByRole('button', { name: 'التبديل إلى الوضع الداكن' }));
     expect(document.documentElement.classList.contains('dark')).toBe(true);
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark');
+    expect(
+      document.querySelector('meta[name="theme-color"]')?.getAttribute('content'),
+    ).toBe(THEME_COLOR_DARK);
 
     unmount();
     document.documentElement.classList.remove('dark');
 
     await renderLoadedApp();
     expect(document.documentElement.classList.contains('dark')).toBe(true);
+    expect(
+      document.querySelector('meta[name="theme-color"]')?.getAttribute('content'),
+    ).toBe(THEME_COLOR_DARK);
 
     await user.click(screen.getByRole('button', { name: 'التبديل إلى الوضع الفاتح' }));
     expect(document.documentElement.classList.contains('dark')).toBe(false);
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('light');
+    expect(
+      document.querySelector('meta[name="theme-color"]')?.getAttribute('content'),
+    ).toBe(THEME_COLOR_LIGHT);
   });
 
   it('handles SyncSheet login, cloud pull, offline creation queuing, and automatic flush when back online', async () => {
@@ -1228,6 +1245,523 @@ describe('كُنّاشة الفوائد — App Integration', () => {
     } finally {
       createElementSpy.mockRestore();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('opens ExportFaidaSheet from FaidaDetailSheet, switches PNG styles, exports Markdown/Anki, copies text, and triggers PDF print', async () => {
+    const user = userEvent.setup();
+    let urlCounter = 0;
+    const blobByUrl = new Map<string, Blob>();
+    const revokedUrls: string[] = [];
+    const downloadedFiles: Array<{ filename: string; blob: Blob }> = [];
+
+    const createObjectURL = vi.fn((blob: Blob) => {
+      urlCounter += 1;
+      const url = `blob:export-single-${urlCounter}`;
+      blobByUrl.set(url, blob);
+      return url;
+    });
+    const revokeObjectURL = vi.fn((url: string) => {
+      revokedUrls.push(url);
+    });
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: createObjectURL,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: revokeObjectURL,
+    });
+
+    const clipboardWrite = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: clipboardWrite },
+    });
+
+    const printSpy = vi.fn();
+    Object.defineProperty(window, 'print', {
+      configurable: true,
+      writable: true,
+      value: printSpy,
+    });
+
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        const blob = blobByUrl.get(this.href);
+        if (blob) {
+          downloadedFiles.push({ filename: this.download, blob });
+        }
+      });
+
+    const originalCreateElement = document.createElement.bind(document);
+    const createElementSpy = vi
+      .spyOn(document, 'createElement')
+      .mockImplementation((tagName: string) => {
+        if (tagName.toLowerCase() !== 'canvas') {
+          return originalCreateElement(tagName);
+        }
+        const ctx = {
+          font: '',
+          fillStyle: '',
+          strokeStyle: '',
+          lineWidth: 1,
+          lineCap: 'butt',
+          direction: 'ltr',
+          textAlign: 'start',
+          textBaseline: 'alphabetic',
+          measureText: vi.fn((text: string) => ({ width: text.length * 16 })),
+          fillRect: vi.fn(),
+          fillText: vi.fn(),
+          beginPath: vi.fn(),
+          moveTo: vi.fn(),
+          lineTo: vi.fn(),
+          arcTo: vi.fn(),
+          closePath: vi.fn(),
+          fill: vi.fn(),
+          stroke: vi.fn(),
+          save: vi.fn(),
+          restore: vi.fn(),
+        };
+        return {
+          width: 0,
+          height: 0,
+          getContext: vi.fn(() => ctx),
+          toBlob: vi.fn((cb: BlobCallback) =>
+            cb(new Blob(['png-card-data'], { type: 'image/png' })),
+          ),
+        } as unknown as HTMLCanvasElement;
+      });
+
+    try {
+      await renderLoadedApp();
+
+      // Open vocalized faida from Home
+      await user.click(
+        screen.getByRole('button', {
+          name: /ضابِطُ الإعرابِ التقديريِّ في الأسماءِ والأفعالِ/,
+        }),
+      );
+      const detailDialog = screen.getByRole('dialog');
+
+      // Open ExportFaidaSheet via مشاركة / تصدير
+      await user.click(
+        within(detailDialog).getByRole('button', { name: 'مشاركة / تصدير' }),
+      );
+      const exportDialog = screen.getByRole('dialog', {
+        name: 'مشاركة وتصدير الفائدة',
+      });
+
+      // Live PNG preview renders
+      const previewImg = await within(exportDialog).findByAltText(
+        /معاينة بطاقة: ضابِطُ الإعرابِ التقديريِّ/,
+      );
+      const firstPreviewUrl = previewImg.getAttribute('src');
+      expect(firstPreviewUrl).toMatch(/^blob:export-single-/);
+
+      // Switch style from ورقي كلاسيكي -> ليلي هادئ -> أخضر تراثي and verify URL cleanup
+      await user.click(within(exportDialog).getByRole('button', { name: 'ليلي هادئ' }));
+      await waitFor(() => {
+        expect(revokedUrls).toContain(firstPreviewUrl);
+      });
+      const secondPreviewUrl = previewImg.getAttribute('src');
+      expect(secondPreviewUrl).not.toBe(firstPreviewUrl);
+
+      await user.click(within(exportDialog).getByRole('button', { name: 'أخضر تراثي' }));
+      await waitFor(() => {
+        expect(revokedUrls).toContain(secondPreviewUrl);
+      });
+
+      // Toggle include comment switch
+      const commentSwitch = within(exportDialog).getByRole('switch');
+      expect(commentSwitch).toHaveAttribute('aria-checked', 'true');
+      await user.click(commentSwitch);
+      expect(commentSwitch).toHaveAttribute('aria-checked', 'false');
+
+      // Save PNG, export Markdown, copy text, export Anki TSV
+      await user.click(within(exportDialog).getByRole('button', { name: 'حفظ الصورة' }));
+      expect(downloadedFiles.some((f) => f.filename.endsWith('.png'))).toBe(true);
+
+      await user.click(
+        within(exportDialog).getByRole('button', { name: /تصدير Markdown/ }),
+      );
+      const mdDownload = downloadedFiles.find((f) => f.filename.endsWith('.md'));
+      expect(mdDownload).toBeDefined();
+      expect(await mdDownload!.blob.text()).toContain('category: "نحو"');
+
+      await user.click(within(exportDialog).getByRole('button', { name: 'نسخ النص' }));
+      expect(clipboardWrite).toHaveBeenCalledWith(
+        expect.stringContaining('ضابِطُ الإعرابِ التقديريِّ'),
+      );
+      expect(within(exportDialog).getByRole('button', { name: 'تم النسخ' })).toBeInTheDocument();
+
+      await user.click(
+        within(exportDialog).getByRole('button', { name: /تصدير بطاقة Anki/ }),
+      );
+      const tsvDownload = downloadedFiles.find((f) => f.filename.endsWith('.tsv'));
+      expect(tsvDownload).toBeDefined();
+      expect(await tsvDownload!.blob.text()).toContain('ضابِطُ الإعرابِ التقديريِّ');
+
+      // Trigger Print / PDF and confirm PrintView renders and cleans up after afterprint
+      await user.click(
+        within(exportDialog).getByRole('button', { name: /طباعة \/ حفظ PDF/ }),
+      );
+      expect(screen.getByRole('region', { name: 'نسخة الطباعة' })).toBeInTheDocument();
+      await waitFor(() => {
+        expect(printSpy).toHaveBeenCalledTimes(1);
+      });
+      window.dispatchEvent(new Event('afterprint'));
+      await waitFor(() => {
+        expect(
+          screen.queryByRole('region', { name: 'نسخة الطباعة' }),
+        ).not.toBeInTheDocument();
+      });
+
+      // Closing ExportFaidaSheet revokes the active preview URL
+      const latestPreviewUrl = previewImg.getAttribute('src');
+      await user.click(within(exportDialog).getByRole('button', { name: 'إغلاق' }));
+      await waitFor(() => {
+        expect(
+          screen.queryByRole('dialog', { name: 'مشاركة وتصدير الفائدة' }),
+        ).not.toBeInTheDocument();
+      });
+      expect(revokedUrls).toContain(latestPreviewUrl);
+    } finally {
+      createElementSpy.mockRestore();
+      anchorClickSpy.mockRestore();
+    }
+  });
+
+  it('supports bulk export from filtered LibraryScreen and from an open book in BooksScreen', async () => {
+    const user = userEvent.setup();
+    let urlCounter = 0;
+    const blobByUrl = new Map<string, Blob>();
+    const downloadedFiles: Array<{ filename: string; blob: Blob }> = [];
+
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn((blob: Blob) => {
+        urlCounter += 1;
+        const url = `blob:export-bulk-${urlCounter}`;
+        blobByUrl.set(url, blob);
+        return url;
+      }),
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    });
+
+    const printSpy = vi.fn();
+    Object.defineProperty(window, 'print', {
+      configurable: true,
+      writable: true,
+      value: printSpy,
+    });
+
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        const blob = blobByUrl.get(this.href);
+        if (blob) {
+          downloadedFiles.push({ filename: this.download, blob });
+        }
+      });
+
+    try {
+      await renderLoadedApp();
+
+      // 1. Navigate to المكتبة and filter by قسم فقه (1 faida)
+      const nav = screen.getByRole('navigation', { name: 'التنقل الرئيسي' });
+      await user.click(within(nav).getByRole('button', { name: 'المكتبة' }));
+
+      const categoryGroup = screen.getByRole('group', { name: 'تصفية حسب القسم' });
+      await user.click(within(categoryGroup).getByRole('button', { name: 'فقه' }));
+
+      await user.click(screen.getByRole('button', { name: 'تصدير الفوائد المعروضة' }));
+      const libBulkDialog = screen.getByRole('dialog', { name: 'تصدير الفوائد' });
+      expect(within(libBulkDialog).getByText('المكتبة · قسم فقه')).toBeInTheDocument();
+      expect(within(libBulkDialog).getByText('فائدة واحدة')).toBeInTheDocument();
+
+      // Export filtered ZIP and verify it contains only the 1 فقه faida
+      await user.click(
+        within(libBulkDialog).getByRole('button', { name: /أرشيف Obsidian \(ZIP\)/ }),
+      );
+      const libZip = downloadedFiles.find((f) => f.filename.endsWith('.zip'));
+      expect(libZip).toBeDefined();
+      const libEntries = unzipSync(new Uint8Array(await libZip!.blob.arrayBuffer()));
+      const libIndex = JSON.parse(strFromU8(libEntries['index.json']!)) as Faida[];
+      expect(libIndex).toHaveLength(1);
+      expect(libIndex[0]?.category).toBe('فقه');
+
+      // Export filtered Anki TSV
+      await user.click(
+        within(libBulkDialog).getByRole('button', { name: /رزمة بطاقات Anki/ }),
+      );
+      expect(downloadedFiles.some((f) => f.filename.endsWith('.tsv'))).toBe(true);
+
+      await user.click(within(libBulkDialog).getByRole('button', { name: 'إغلاق' }));
+      await waitFor(() => {
+        expect(
+          screen.queryByRole('dialog', { name: 'تصدير الفوائد' }),
+        ).not.toBeInTheDocument();
+      });
+
+      // 2. Navigate to الكتب -> open جامع العلوم والحكم (2 fawaid) -> bulk export
+      await user.click(within(nav).getByRole('button', { name: 'الكتب' }));
+      await user.click(screen.getByRole('button', { name: /جامع العلوم والحكم/ }));
+
+      await user.click(
+        screen.getByRole('button', { name: 'تصدير فوائد جامع العلوم والحكم' }),
+      );
+      const bookBulkDialog = screen.getByRole('dialog', { name: 'تصدير الفوائد' });
+      expect(within(bookBulkDialog).getByText('جامع العلوم والحكم')).toBeInTheDocument();
+      expect(within(bookBulkDialog).getByText('فائدتان')).toBeInTheDocument();
+
+      await user.click(
+        within(bookBulkDialog).getByRole('button', { name: /أرشيف Obsidian \(ZIP\)/ }),
+      );
+      const bookZip = downloadedFiles[downloadedFiles.length - 1];
+      expect(bookZip?.filename).toContain('جامع العلوم والحكم');
+      const bookEntries = unzipSync(new Uint8Array(await bookZip!.blob.arrayBuffer()));
+      const bookIndex = JSON.parse(strFromU8(bookEntries['index.json']!)) as Faida[];
+      expect(bookIndex).toHaveLength(2);
+      expect(bookIndex.every((item) => item.book === 'جامع العلوم والحكم')).toBe(true);
+
+      // Print book collection — verify author subtitle is shown without duplicating brand name
+      await user.click(
+        within(bookBulkDialog).getByRole('button', { name: /طباعة \/ حفظ PDF/ }),
+      );
+      const printSection = screen.getByRole('region', { name: 'نسخة الطباعة' });
+      expect(within(printSection).getByText(/ابن رجب الحنبلي · فائدتان/)).toBeInTheDocument();
+      await waitFor(() => {
+        expect(printSpy).toHaveBeenCalledTimes(1);
+      });
+      window.dispatchEvent(new Event('afterprint'));
+      await waitFor(() => {
+        expect(
+          screen.queryByRole('region', { name: 'نسخة الطباعة' }),
+        ).not.toBeInTheDocument();
+      });
+    } finally {
+      anchorClickSpy.mockRestore();
+    }
+  });
+
+  it('clears stale PNG blob/URL and disables Save PNG when a style switch fails to render', async () => {
+    const user = userEvent.setup();
+    let urlCounter = 0;
+    const revokedUrls: string[] = [];
+    let shouldFailNextBlob = false;
+
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(() => {
+        urlCounter += 1;
+        return `blob:export-err-${urlCounter}`;
+      }),
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn((url: string) => {
+        revokedUrls.push(url);
+      }),
+    });
+
+    const originalCreateElement = document.createElement.bind(document);
+    const createElementSpy = vi
+      .spyOn(document, 'createElement')
+      .mockImplementation((tagName: string) => {
+        if (tagName.toLowerCase() !== 'canvas') {
+          return originalCreateElement(tagName);
+        }
+        const ctx = {
+          font: '',
+          fillStyle: '',
+          strokeStyle: '',
+          lineWidth: 1,
+          lineCap: 'butt',
+          direction: 'ltr',
+          textAlign: 'start',
+          textBaseline: 'alphabetic',
+          measureText: vi.fn((text: string) => ({ width: text.length * 16 })),
+          fillRect: vi.fn(),
+          fillText: vi.fn(),
+          beginPath: vi.fn(),
+          moveTo: vi.fn(),
+          lineTo: vi.fn(),
+          arcTo: vi.fn(),
+          closePath: vi.fn(),
+          fill: vi.fn(),
+          stroke: vi.fn(),
+          save: vi.fn(),
+          restore: vi.fn(),
+        };
+        return {
+          width: 0,
+          height: 0,
+          getContext: vi.fn(() => ctx),
+          toBlob: vi.fn((cb: BlobCallback) => {
+            cb(shouldFailNextBlob ? null : new Blob(['png-ok'], { type: 'image/png' }));
+          }),
+        } as unknown as HTMLCanvasElement;
+      });
+
+    try {
+      await renderLoadedApp();
+
+      await user.click(
+        screen.getByRole('button', {
+          name: /ضابِطُ الإعرابِ التقديريِّ في الأسماءِ والأفعالِ/,
+        }),
+      );
+      await user.click(screen.getByRole('button', { name: 'مشاركة / تصدير' }));
+
+      const exportDialog = screen.getByRole('dialog', { name: 'مشاركة وتصدير الفائدة' });
+      const firstImg = await within(exportDialog).findByAltText(
+        /معاينة بطاقة: ضابِطُ الإعرابِ التقديريِّ/,
+      );
+      const firstUrl = firstImg.getAttribute('src');
+      expect(firstUrl).toBe('blob:export-err-1');
+      expect(within(exportDialog).getByRole('button', { name: 'حفظ الصورة' })).toBeEnabled();
+
+      // Cause next style render to fail -> old URL must be revoked, preview removed, and Save PNG disabled
+      shouldFailNextBlob = true;
+      await user.click(within(exportDialog).getByRole('button', { name: 'ليلي هادئ' }));
+
+      expect(
+        await within(exportDialog).findByText(/تعذّر تحويل البطاقة إلى صورة PNG/),
+      ).toBeInTheDocument();
+      expect(revokedUrls).toContain(firstUrl);
+      expect(
+        within(exportDialog).queryByAltText(/معاينة بطاقة:/),
+      ).not.toBeInTheDocument();
+      expect(within(exportDialog).getByRole('button', { name: 'حفظ الصورة' })).toBeDisabled();
+    } finally {
+      createElementSpy.mockRestore();
+    }
+  });
+
+  it('applies print:hidden only during active print jobs, waits for fonts.ready, and cleans up via matchMedia/focus without premature unmount', async () => {
+    const user = userEvent.setup();
+    const printSpy = vi.fn();
+    Object.defineProperty(window, 'print', {
+      configurable: true,
+      writable: true,
+      value: printSpy,
+    });
+
+    const mediaListeners = new Set<(event: MediaQueryListEvent) => void>();
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(
+          (eventName: string, cb: (event: MediaQueryListEvent) => void) => {
+            if (query === 'print' && eventName === 'change') {
+              mediaListeners.add(cb);
+            }
+          },
+        ),
+        removeEventListener: vi.fn(
+          (eventName: string, cb: (event: MediaQueryListEvent) => void) => {
+            if (query === 'print' && eventName === 'change') {
+              mediaListeners.delete(cb);
+            }
+          },
+        ),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+
+    const fontsDeferred: { resolve: (() => void) | null } = { resolve: null };
+    const fontsReadyPromise = new Promise<void>((resolve) => {
+      fontsDeferred.resolve = resolve;
+    });
+    const originalFonts = Object.getOwnPropertyDescriptor(document, 'fonts');
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: { ready: fontsReadyPromise },
+    });
+
+    try {
+      const { container } = await renderLoadedApp();
+
+      // Without an active print job, app shell must NOT have print:hidden (manual Ctrl+P stays usable)
+      const appShell = container.firstElementChild;
+      expect(appShell).not.toHaveClass('print:hidden');
+
+      // Open Library -> BulkExportSheet -> Print
+      const nav = screen.getByRole('navigation', { name: 'التنقل الرئيسي' });
+      await user.click(within(nav).getByRole('button', { name: 'المكتبة' }));
+      await user.click(screen.getByRole('button', { name: 'تصدير الفوائد المعروضة' }));
+      const bulkDialog = screen.getByRole('dialog', { name: 'تصدير الفوائد' });
+      await user.click(
+        within(bulkDialog).getByRole('button', { name: /طباعة \/ حفظ PDF/ }),
+      );
+
+      // App shell gets print:hidden and PrintView mounts, but window.print waits for document.fonts.ready
+      expect(appShell).toHaveClass('print:hidden');
+      expect(screen.getByRole('region', { name: 'نسخة الطباعة' })).toBeInTheDocument();
+      expect(printSpy).not.toHaveBeenCalled();
+
+      fontsDeferred.resolve?.();
+      await waitFor(() => {
+        expect(printSpy).toHaveBeenCalledTimes(1);
+      });
+
+      // matchMedia('print') change to matches=false cleanly clears PrintView and restores appShell
+      for (const listener of [...mediaListeners]) {
+        listener({ matches: false, media: 'print' } as MediaQueryListEvent);
+      }
+
+      await waitFor(() => {
+        expect(
+          screen.queryByRole('region', { name: 'نسخة الطباعة' }),
+        ).not.toBeInTheDocument();
+      });
+      expect(appShell).not.toHaveClass('print:hidden');
+
+      // Trigger print a second time and verify focus fallback cleans up after returning focus
+      await user.click(
+        within(bulkDialog).getByRole('button', { name: /طباعة \/ حفظ PDF/ }),
+      );
+      await waitFor(() => {
+        expect(printSpy).toHaveBeenCalledTimes(2);
+      });
+      window.dispatchEvent(new Event('focus'));
+      await waitFor(
+        () => {
+          expect(
+            screen.queryByRole('region', { name: 'نسخة الطباعة' }),
+          ).not.toBeInTheDocument();
+        },
+        { timeout: 1_500 },
+      );
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: originalMatchMedia,
+      });
+      if (originalFonts) {
+        Object.defineProperty(document, 'fonts', originalFonts);
+      } else {
+        delete (document as unknown as Record<string, unknown>).fonts;
+      }
     }
   });
 });

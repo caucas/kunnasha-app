@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
-import { ArrowRight, BookText, ChevronLeft, FileText } from 'lucide-react';
+import { ArrowRight, BookText, ChevronLeft, Download, FileText } from 'lucide-react';
 import type { Faida } from '../types/faida';
+import type { BulkExportTarget } from '../components/BulkExportSheet';
 import { CategoryChip } from '../components/CategoryChip';
 import { FaidaCard } from '../components/FaidaCard';
 import { groupFawaidByBook } from '../utils/fawaid';
@@ -9,9 +10,14 @@ import { formatBookCount, formatFaidaCount } from '../utils/formatters';
 interface BooksScreenProps {
   fawaid: readonly Faida[];
   onSelectFaida: (faida: Faida) => void;
+  onOpenBulkExport: (target: BulkExportTarget) => void;
 }
 
-export function BooksScreen({ fawaid, onSelectFaida }: BooksScreenProps) {
+export function BooksScreen({
+  fawaid,
+  onSelectFaida,
+  onOpenBulkExport,
+}: BooksScreenProps) {
   const [selectedBookName, setSelectedBookName] = useState<string | null>(null);
 
   const bookGroups = useMemo(() => groupFawaidByBook(fawaid), [fawaid]);
@@ -29,14 +35,35 @@ export function BooksScreen({ fawaid, onSelectFaida }: BooksScreenProps) {
   if (activeBook) {
     return (
       <div className="space-y-4">
-        <button
-          type="button"
-          onClick={() => setSelectedBookName(null)}
-          className="inline-flex items-center gap-1.5 rounded-xl px-2 py-1.5 text-sm font-semibold text-accent transition-colors hover:bg-accent-soft"
-        >
-          <ArrowRight className="h-4 w-4" aria-hidden="true" />
-          <span>العودة إلى الكتب</span>
-        </button>
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setSelectedBookName(null)}
+            className="inline-flex items-center gap-1.5 rounded-xl px-2 py-1.5 text-sm font-semibold text-accent transition-colors hover:bg-accent-soft"
+          >
+            <ArrowRight className="h-4 w-4" aria-hidden="true" />
+            <span>العودة إلى الكتب</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              onOpenBulkExport({
+                scopeLabel: activeBook.book,
+                subtitle: activeBook.author,
+                filenameBase: activeBook.book,
+                fawaid: activeBook.fawaid,
+              })
+            }
+            disabled={activeBook.fawaid.length === 0}
+            aria-label={`تصدير فوائد ${activeBook.book}`}
+            title="تصدير فوائد هذا الكتاب"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-line bg-card px-3 py-1.5 text-xs font-semibold text-ink transition-colors hover:border-accent/40 hover:bg-accent-soft hover:text-accent disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>تصدير</span>
+          </button>
+        </div>
 
         <section className="featured-surface rounded-3xl p-5">
           <div className="flex items-start gap-3.5">

@@ -10,13 +10,27 @@ import {
   type Category,
 } from './faida.js';
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const GEMINI_REQUEST_TIMEOUT_MS = 50_000;
 export const MAX_IMAGE_BASE64_BYTES = 4_000_000;
 export const MAX_EXTRACT_TEXT_LENGTH = 20_000;
 export const MAX_EXTRACTED_DRAFTS = 5;
 export const MAX_DRAFT_TAGS = 5;
 export const MAX_WARNING_LENGTH = 500;
+
+export type ExtractFailureStage =
+  | 'sdk_call'
+  | 'json_parse'
+  | 'schema_validation'
+  | 'timeout';
+
+export interface ExtractErrorLogEntry {
+  stage: ExtractFailureStage;
+  model: string;
+  status: number | null;
+  code: string | number | null;
+  message: string;
+}
 
 export const ALLOWED_IMAGE_MIME_TYPES = [
   'image/jpeg',
@@ -76,9 +90,6 @@ export interface GeminiGenerateContentParams {
     responseMimeType: 'application/json';
     responseSchema: Schema;
     temperature?: number;
-    thinkingConfig?: {
-      thinkingBudget: number;
-    };
     abortSignal?: AbortSignal;
     httpOptions?: {
       timeout: number;
@@ -94,13 +105,25 @@ export interface GeminiClientLike {
   };
 }
 
+export interface ExtractErrorMeta {
+  stage?: ExtractFailureStage;
+  code?: string | number | null;
+  logMessage?: string;
+}
+
 export class ExtractError extends Error {
   readonly status: number;
+  readonly stage?: ExtractFailureStage;
+  readonly code?: string | number | null;
+  readonly logMessage?: string;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, meta?: ExtractErrorMeta) {
     super(message);
     this.name = 'ExtractError';
     this.status = status;
+    this.stage = meta?.stage;
+    this.code = meta?.code;
+    this.logMessage = meta?.logMessage;
   }
 }
 
@@ -342,6 +365,11 @@ export function sanitizeExtractResponse(
     throw new ExtractError(
       502,
       'لم يُرجع الذكاء الاصطناعي استجابة صالحة — يرجى المحاولة مجدداً',
+      {
+        stage: 'schema_validation',
+        code: 'EMPTY_RESPONSE',
+        logMessage: 'Gemini returned an empty response payload',
+      },
     );
   }
 
@@ -352,6 +380,11 @@ export function sanitizeExtractResponse(
     throw new ExtractError(
       502,
       'تعذّرت قراءة استجابة الذكاء الاصطناعي — يرجى المحاولة مجدداً',
+      {
+        stage: 'json_parse',
+        code: 'JSON_PARSE_ERROR',
+        logMessage: 'Failed to parse JSON response from Gemini',
+      },
     );
   }
 
@@ -359,6 +392,11 @@ export function sanitizeExtractResponse(
     throw new ExtractError(
       502,
       'تنسيق استجابة الذكاء الاصطناعي غير صالح — يرجى المحاولة مجدداً',
+      {
+        stage: 'schema_validation',
+        code: 'INVALID_ROOT_TYPE',
+        logMessage: 'Gemini JSON response root is not an object',
+      },
     );
   }
 
@@ -367,6 +405,11 @@ export function sanitizeExtractResponse(
     throw new ExtractError(
       502,
       'تنسيق استجابة الذكاء الاصطناعي غير صالح — يرجى المحاولة مجدداً',
+      {
+        stage: 'schema_validation',
+        code: 'INVALID_DRAFTS_FIELD',
+        logMessage: 'Gemini JSON response missing drafts array',
+      },
     );
   }
 
@@ -431,6 +474,11 @@ export function sanitizeExtractResponse(
       throw new ExtractError(
         502,
         'تنسيق استجابة الذكاء الاصطناعي غير صالح — يرجى المحاولة مجدداً',
+        {
+          stage: 'schema_validation',
+          code: 'EMPTY_VALID_DRAFTS',
+          logMessage: 'Gemini returned drafts entries without valid title/content',
+        },
       );
     }
     return {
@@ -466,18 +514,188 @@ function buildSourceHintPrompt(sourceHint?: ExtractSourceHint): string {
   return `\n\nبيانات المصدر التي أدخلها المستخدم (اعتمدها ما لم يرد تفصيل أدق داخل النص/الصفحة):\n${lines.join('\n')}`;
 }
 
+interface UpstreamErrorDetails {
+  status: number | null;
+  code: string | number | null;
+  rawMessage: string;
+  name?: string;
+}
+
+function readUpstreamErrorDetails(error: unknown): UpstreamErrorDetails {
+  const errObj = error as
+    | { status?: unknown; code?: unknown; name?: unknown; message?: unknown }
+    | null
+    | undefined;
+  const status = typeof errObj?.status === 'number' ? errObj.status : null;
+  const code =
+    typeof errObj?.code === 'number' || typeof errObj?.code === 'string'
+      ? errObj.code
+      : null;
+  const rawMessage = typeof errObj?.message === 'string' ? errObj.message : '';
+  const name = typeof errObj?.name === 'string' ? errObj.name : undefined;
+
+  return { status, code, rawMessage, name };
+}
+
+const MIN_FRAGMENT_REDACT_LEN = 24;
+const MAX_LINE_SCAN_LENGTH = 25_000;
+
+function redactExact(text: string, needle: string): string {
+  if (!needle || needle.length < 4 || !text.includes(needle)) {
+    return text;
+  }
+  return text.split(needle).join('[REDACTED]');
+}
+
+function redactSubstringFragments(text: string, source: string): string {
+  if (source.length < MIN_FRAGMENT_REDACT_LEN || text.length < MIN_FRAGMENT_REDACT_LEN) {
+    return text;
+  }
+
+  let result = text;
+  const maxOffset = Math.min(source.length, MAX_LINE_SCAN_LENGTH) - MIN_FRAGMENT_REDACT_LEN;
+
+  for (let offset = 0; offset <= maxOffset; offset += MIN_FRAGMENT_REDACT_LEN) {
+    const anchor = source.slice(offset, offset + MIN_FRAGMENT_REDACT_LEN);
+    let idx = result.indexOf(anchor);
+    while (idx !== -1) {
+      let start = idx;
+      let srcStart = offset;
+      while (start > 0 && srcStart > 0 && result[start - 1] === source[srcStart - 1]) {
+        start -= 1;
+        srcStart -= 1;
+      }
+
+      let end = idx + MIN_FRAGMENT_REDACT_LEN;
+      let srcEnd = offset + MIN_FRAGMENT_REDACT_LEN;
+      while (
+        end < result.length &&
+        srcEnd < source.length &&
+        result[end] === source[srcEnd]
+      ) {
+        end += 1;
+        srcEnd += 1;
+      }
+
+      result = `${result.slice(0, start)}[REDACTED]${result.slice(end)}`;
+      idx = result.indexOf(anchor, start + '[REDACTED]'.length);
+    }
+  }
+
+  if (source.length > MIN_FRAGMENT_REDACT_LEN && source.length <= MAX_LINE_SCAN_LENGTH) {
+    const tailAnchor = source.slice(source.length - MIN_FRAGMENT_REDACT_LEN);
+    let idx = result.indexOf(tailAnchor);
+    while (idx !== -1) {
+      let start = idx;
+      let srcStart = source.length - MIN_FRAGMENT_REDACT_LEN;
+      while (start > 0 && srcStart > 0 && result[start - 1] === source[srcStart - 1]) {
+        start -= 1;
+        srcStart -= 1;
+      }
+      result = `${result.slice(0, start)}[REDACTED]${result.slice(idx + MIN_FRAGMENT_REDACT_LEN)}`;
+      idx = result.indexOf(tailAnchor, start + '[REDACTED]'.length);
+    }
+  }
+
+  return result;
+}
+
+export function sanitizeLogMessage(
+  rawMessage: string,
+  sensitiveValues: readonly string[] = [],
+): string {
+  let cleaned = rawMessage.replace(/[\r\n]+/g, ' ').trim();
+
+  // Redact data-URI images, known key/header patterns, and long raw base64 chunks first
+  cleaned = cleaned
+    .replace(
+      /data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi,
+      '[REDACTED_IMAGE]',
+    )
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
+    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(
+      /((?:x-goog-api-key|api[-_]?key)\s*[:=]\s*["']?)[^\s"',;}{]+/gi,
+      '$1[REDACTED]',
+    )
+    .replace(
+      /(authorization\s*[:=]\s*["']?bearer\s+)[^\s"',;}{]+/gi,
+      '$1[REDACTED]',
+    )
+    .replace(/(\bbearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/[A-Za-z0-9+/]{64,}={0,2}/g, '[REDACTED_BASE64]');
+
+  for (const secret of sensitiveValues) {
+    if (!secret || secret.length < 4) {
+      continue;
+    }
+
+    const normalized = secret.replace(/[\r\n]+/g, ' ').trim();
+    const jsonEscaped = JSON.stringify(secret).slice(1, -1);
+
+    cleaned = redactExact(cleaned, secret);
+    cleaned = redactExact(cleaned, normalized);
+    cleaned = redactExact(cleaned, jsonEscaped);
+
+    if (secret.length >= MIN_FRAGMENT_REDACT_LEN) {
+      const lines = secret.split(/[\r\n]+/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (line.length < MIN_FRAGMENT_REDACT_LEN) {
+          continue;
+        }
+        cleaned = redactExact(cleaned, line);
+        cleaned = redactExact(cleaned, JSON.stringify(line).slice(1, -1));
+        if (line.length <= MAX_LINE_SCAN_LENGTH) {
+          cleaned = redactSubstringFragments(cleaned, line);
+        } else {
+          // For oversized inputs (e.g. large base64 images), redact leading prefix if echoed
+          cleaned = redactSubstringFragments(cleaned, line.slice(0, 256));
+        }
+      }
+
+      if (normalized.length >= MIN_FRAGMENT_REDACT_LEN && normalized.length <= MAX_LINE_SCAN_LENGTH) {
+        cleaned = redactSubstringFragments(cleaned, normalized);
+      }
+      if (jsonEscaped.length >= MIN_FRAGMENT_REDACT_LEN && jsonEscaped.length <= MAX_LINE_SCAN_LENGTH) {
+        cleaned = redactSubstringFragments(cleaned, jsonEscaped);
+      }
+    }
+  }
+
+  if (!cleaned) {
+    return 'Unknown extraction error';
+  }
+
+  return cleaned.length > 240 ? `${cleaned.slice(0, 240)}…` : cleaned;
+}
+
+export function logExtractFailure(entry: ExtractErrorLogEntry): void {
+  console.error({
+    stage: entry.stage,
+    model: entry.model,
+    status: entry.status,
+    code: entry.code,
+    message: entry.message,
+  });
+}
+
+export function resolveGeminiApiKey(override?: string): string {
+  const raw = override !== undefined ? override : process.env.GEMINI_API_KEY;
+  return (raw ?? '').trim();
+}
+
+export function resolveGeminiModel(override?: string): string {
+  const raw = override !== undefined ? override : process.env.GEMINI_MODEL;
+  return (raw ?? '').trim() || DEFAULT_GEMINI_MODEL;
+}
+
 function classifyUpstreamError(error: unknown): ExtractError {
   if (error instanceof ExtractError) {
     return error;
   }
 
-  const errObj = error as
-    | { status?: number; code?: number | string; name?: string; message?: string }
-    | null
-    | undefined;
-  const status = typeof errObj?.status === 'number' ? errObj.status : undefined;
-  const code = errObj?.code;
-  const message = typeof errObj?.message === 'string' ? errObj.message : '';
+  const { status, code, rawMessage: message, name } = readUpstreamErrorDetails(error);
 
   if (
     status === 429 ||
@@ -489,26 +707,29 @@ function classifyUpstreamError(error: unknown): ExtractError {
     return new ExtractError(
       429,
       'تم تجاوز حد طلبات الذكاء الاصطناعي حالياً — يرجى المحاولة بعد قليل',
+      { stage: 'sdk_call', code: code ?? 429 },
     );
   }
 
   if (
     status === 504 ||
     status === 408 ||
-    errObj?.name === 'AbortError' ||
-    errObj?.name === 'TimeoutError' ||
+    name === 'AbortError' ||
+    name === 'TimeoutError' ||
     message.includes('DEADLINE_EXCEEDED') ||
     message.toLowerCase().includes('timeout')
   ) {
     return new ExtractError(
       504,
       'انتهت مهلة الاستجابة من خدمة الذكاء الاصطناعي — يرجى المحاولة مجدداً',
+      { stage: 'timeout', code: code ?? 'DEADLINE_EXCEEDED' },
     );
   }
 
   return new ExtractError(
     502,
     'تعذّر تحليل المحتوى عبر خدمة الذكاء الاصطناعي — يرجى المحاولة مجدداً',
+    { stage: 'sdk_call', code },
   );
 }
 
@@ -519,23 +740,26 @@ export interface ExtractFawaidOptions {
   timeoutMs?: number;
 }
 
-function isGemini25Model(model: string): boolean {
-  const normalized = model.trim().toLowerCase().replace(/^models\//, '');
-  return normalized.startsWith('gemini-2.5');
-}
-
 export async function extractFawaid(
   input: ValidatedExtractRequest,
   options: ExtractFawaidOptions = {},
 ): Promise<ExtractResult> {
-  const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY?.trim() ?? '';
-  const model = options.model ?? (process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL);
+  const apiKey = resolveGeminiApiKey(options.apiKey);
+  const model = resolveGeminiModel(options.model);
   const timeoutMs = options.timeoutMs ?? GEMINI_REQUEST_TIMEOUT_MS;
 
   if (!options.client && !apiKey) {
+    logExtractFailure({
+      stage: 'sdk_call',
+      model,
+      status: 503,
+      code: 'MISSING_API_KEY',
+      message: 'GEMINI_API_KEY is missing or empty',
+    });
     throw new ExtractError(
       503,
       'خدمة الاستخراج بالذكاء الاصطناعي غير مفعّلة على الخادم',
+      { stage: 'sdk_call', code: 'MISSING_API_KEY' },
     );
   }
 
@@ -583,8 +807,12 @@ export async function extractFawaid(
     httpOptions: {
       timeout: timeoutMs,
     },
-    ...(isGemini25Model(model) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
   };
+
+  const sensitiveValues = [
+    apiKey,
+    ...(input.mode === 'image' ? [input.imageBase64] : [input.text]),
+  ].filter(Boolean);
 
   let response: { text?: string | null };
   try {
@@ -598,12 +826,49 @@ export async function extractFawaid(
 
     response = await Promise.race([generatePromise, timeoutPromise]);
   } catch (error) {
-    throw classifyUpstreamError(error);
+    const classified = classifyUpstreamError(error);
+    const details = readUpstreamErrorDetails(error);
+    const stage: ExtractFailureStage =
+      classified.stage === 'timeout' || classified.status === 504
+        ? 'timeout'
+        : 'sdk_call';
+
+    logExtractFailure({
+      stage,
+      model,
+      status: details.status ?? classified.status,
+      code: details.code ?? classified.code ?? null,
+      message: sanitizeLogMessage(details.rawMessage || classified.name, sensitiveValues),
+    });
+
+    throw classified;
   } finally {
     if (timeoutId !== undefined) {
       clearTimeout(timeoutId);
     }
   }
 
-  return sanitizeExtractResponse(response.text, input.sourceHint);
+  try {
+    return sanitizeExtractResponse(response.text, input.sourceHint);
+  } catch (error) {
+    if (error instanceof ExtractError) {
+      logExtractFailure({
+        stage: error.stage ?? 'schema_validation',
+        model,
+        status: error.status,
+        code: error.code ?? null,
+        message: error.logMessage ?? 'Gemini response validation failed',
+      });
+    } else {
+      const details = readUpstreamErrorDetails(error);
+      logExtractFailure({
+        stage: 'schema_validation',
+        model,
+        status: 502,
+        code: details.code,
+        message: sanitizeLogMessage(details.rawMessage, sensitiveValues),
+      });
+    }
+    throw error;
+  }
 }

@@ -24,6 +24,7 @@ interface FaidaDetailSheetProps {
   suspendEscape?: boolean;
   onClose: () => void;
   onEdit: (faida: Faida) => void;
+  onExport: (faida: Faida) => void;
   onToggleFavorite: (id: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onSelectTag: (tag: string) => void;
@@ -35,6 +36,7 @@ interface FaidaDetailDialogProps {
   suspendEscape?: boolean;
   onClose: () => void;
   onEdit: (faida: Faida) => void;
+  onExport: (faida: Faida) => void;
   onToggleFavorite: (id: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onSelectTag: (tag: string) => void;
@@ -46,6 +48,7 @@ function FaidaDetailDialog({
   suspendEscape = false,
   onClose,
   onEdit,
+  onExport,
   onToggleFavorite,
   onDelete,
   onSelectTag,
@@ -328,9 +331,10 @@ function FaidaDetailDialog({
 
                 <button
                   type="button"
-                  onClick={() =>
-                    setNotice('قريباً — ستتوفر المشاركة والتصدير في المرحلة الخامسة.')
-                  }
+                  onClick={() => {
+                    setNotice(null);
+                    onExport(faida);
+                  }}
                   className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-line bg-subtle/70 px-3 py-2.5 text-xs font-semibold text-ink transition-colors hover:bg-subtle"
                 >
                   <Share2 className="h-4 w-4 text-muted" aria-hidden="true" />
@@ -363,6 +367,7 @@ export function FaidaDetailSheet({
   suspendEscape,
   onClose,
   onEdit,
+  onExport,
   onToggleFavorite,
   onDelete,
   onSelectTag,
@@ -379,6 +384,7 @@ export function FaidaDetailSheet({
       suspendEscape={suspendEscape}
       onClose={onClose}
       onEdit={onEdit}
+      onExport={onExport}
       onToggleFavorite={onToggleFavorite}
       onDelete={onDelete}
       onSelectTag={onSelectTag}

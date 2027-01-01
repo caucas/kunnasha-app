@@ -43,16 +43,18 @@ export function isValidCategory(value: unknown): value is Category {
   return typeof value === 'string' && (CATEGORIES as readonly string[]).includes(value);
 }
 
+const UTF8_ENCODER = new TextEncoder();
+
 export function isPayloadWithinSizeLimit(
   rawBody: unknown,
   maxBytes: number = MAX_FAIDA_PAYLOAD_BYTES,
 ): boolean {
   if (typeof rawBody === 'string') {
-    return Buffer.byteLength(rawBody, 'utf8') <= maxBytes;
+    return UTF8_ENCODER.encode(rawBody).byteLength <= maxBytes;
   }
   if (rawBody && typeof rawBody === 'object') {
     try {
-      return Buffer.byteLength(JSON.stringify(rawBody), 'utf8') <= maxBytes;
+      return UTF8_ENCODER.encode(JSON.stringify(rawBody)).byteLength <= maxBytes;
     } catch {
       return false;
     }
