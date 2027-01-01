@@ -9,6 +9,7 @@ import {
   resolveGeminiModel,
   sanitizeLogMessage,
   validateExtractRequest,
+  type ValidatedExtractRequest,
 } from './_lib/extract.js';
 import { isPayloadWithinSizeLimit } from './_lib/faida.js';
 
@@ -64,8 +65,9 @@ export default async function handler(
     return;
   }
 
+  let validated: ValidatedExtractRequest | undefined;
   try {
-    const validated = validateExtractRequest(body);
+    validated = validateExtractRequest(body);
     const result = await extractFawaid(validated, {
       apiKey,
       model,
@@ -78,13 +80,27 @@ export default async function handler(
       return;
     }
 
+    const sensitiveValues: string[] = [apiKey];
+    if (validated) {
+      sensitiveValues.push(
+        validated.mode === 'image' ? validated.imageBase64 : validated.text,
+      );
+    } else {
+      if (typeof body.text === 'string' && body.text.trim()) {
+        sensitiveValues.push(body.text);
+      }
+      if (typeof body.imageBase64 === 'string' && body.imageBase64.trim()) {
+        sensitiveValues.push(body.imageBase64);
+      }
+    }
+
     const rawMessage = err instanceof Error ? err.message : 'Unexpected extraction error';
     logExtractFailure({
       stage: 'sdk_call',
       model,
       status: 502,
       code: 'UNEXPECTED_ERROR',
-      message: sanitizeLogMessage(rawMessage, [apiKey]),
+      message: sanitizeLogMessage(rawMessage, sensitiveValues),
     });
 
     res.status(502).json({

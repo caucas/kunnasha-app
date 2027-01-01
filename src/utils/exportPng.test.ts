@@ -263,4 +263,34 @@ describe('src/utils/exportPng', () => {
       'تعذّر تحويل البطاقة إلى صورة PNG',
     );
   });
+
+  it('sets ctx.direction to rtl before Pass 1 measurements and reserves dynamic width for wide fallback brand metrics', async () => {
+    const recorded = createMockCanvasContext(26); // Wide fallback font: brandLabel ('كُنّاشة الفوائد') > 240px
+    let directionAtFirstMeasure: string | null = null;
+    const origMeasure = recorded.ctx.measureText;
+    recorded.ctx.measureText = vi.fn((text: string) => {
+      if (directionAtFirstMeasure === null) {
+        directionAtFirstMeasure = recorded.ctx.direction;
+      }
+      return origMeasure(text);
+    });
+
+    const canvas = createFakeCanvas(recorded.ctx);
+    const wideSourceFaida: Faida = {
+      ...SAMPLE_FAIDA,
+      book: 'كتاب طويل العنوان جداً في أصول الفقه واللغة العربية المعاصرة',
+    };
+
+    await renderFaidaCardToCanvas(wideSourceFaida, { canvas });
+
+    expect(directionAtFirstMeasure).toBe('rtl');
+    // Book line should wrap/truncate cleanly within dynamically reduced sourceMaxWidth
+    const drawnBookLines = recorded.drawnTexts.filter((t) => t.includes('كتاب'));
+    expect(drawnBookLines.length).toBeGreaterThan(0);
+    for (const line of drawnBookLines) {
+      expect(recorded.ctx.measureText(line).width).toBeLessThanOrEqual(
+        PNG_CARD_WIDTH - 200 - (Math.ceil(recorded.ctx.measureText('كُنّاشة الفوائد').width) + 48),
+      );
+    }
+  });
 });

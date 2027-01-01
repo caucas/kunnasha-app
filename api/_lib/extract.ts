@@ -537,22 +537,131 @@ function readUpstreamErrorDetails(error: unknown): UpstreamErrorDetails {
   return { status, code, rawMessage, name };
 }
 
+const MIN_FRAGMENT_REDACT_LEN = 24;
+const MAX_LINE_SCAN_LENGTH = 25_000;
+
+function redactExact(text: string, needle: string): string {
+  if (!needle || needle.length < 4 || !text.includes(needle)) {
+    return text;
+  }
+  return text.split(needle).join('[REDACTED]');
+}
+
+function redactSubstringFragments(text: string, source: string): string {
+  if (source.length < MIN_FRAGMENT_REDACT_LEN || text.length < MIN_FRAGMENT_REDACT_LEN) {
+    return text;
+  }
+
+  let result = text;
+  const maxOffset = Math.min(source.length, MAX_LINE_SCAN_LENGTH) - MIN_FRAGMENT_REDACT_LEN;
+
+  for (let offset = 0; offset <= maxOffset; offset += MIN_FRAGMENT_REDACT_LEN) {
+    const anchor = source.slice(offset, offset + MIN_FRAGMENT_REDACT_LEN);
+    let idx = result.indexOf(anchor);
+    while (idx !== -1) {
+      let start = idx;
+      let srcStart = offset;
+      while (start > 0 && srcStart > 0 && result[start - 1] === source[srcStart - 1]) {
+        start -= 1;
+        srcStart -= 1;
+      }
+
+      let end = idx + MIN_FRAGMENT_REDACT_LEN;
+      let srcEnd = offset + MIN_FRAGMENT_REDACT_LEN;
+      while (
+        end < result.length &&
+        srcEnd < source.length &&
+        result[end] === source[srcEnd]
+      ) {
+        end += 1;
+        srcEnd += 1;
+      }
+
+      result = `${result.slice(0, start)}[REDACTED]${result.slice(end)}`;
+      idx = result.indexOf(anchor, start + '[REDACTED]'.length);
+    }
+  }
+
+  if (source.length > MIN_FRAGMENT_REDACT_LEN && source.length <= MAX_LINE_SCAN_LENGTH) {
+    const tailAnchor = source.slice(source.length - MIN_FRAGMENT_REDACT_LEN);
+    let idx = result.indexOf(tailAnchor);
+    while (idx !== -1) {
+      let start = idx;
+      let srcStart = source.length - MIN_FRAGMENT_REDACT_LEN;
+      while (start > 0 && srcStart > 0 && result[start - 1] === source[srcStart - 1]) {
+        start -= 1;
+        srcStart -= 1;
+      }
+      result = `${result.slice(0, start)}[REDACTED]${result.slice(idx + MIN_FRAGMENT_REDACT_LEN)}`;
+      idx = result.indexOf(tailAnchor, start + '[REDACTED]'.length);
+    }
+  }
+
+  return result;
+}
+
 export function sanitizeLogMessage(
   rawMessage: string,
   sensitiveValues: readonly string[] = [],
 ): string {
   let cleaned = rawMessage.replace(/[\r\n]+/g, ' ').trim();
 
+  // Redact data-URI images, known key/header patterns, and long raw base64 chunks first
+  cleaned = cleaned
+    .replace(
+      /data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi,
+      '[REDACTED_IMAGE]',
+    )
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
+    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(
+      /((?:x-goog-api-key|api[-_]?key)\s*[:=]\s*["']?)[^\s"',;}{]+/gi,
+      '$1[REDACTED]',
+    )
+    .replace(
+      /(authorization\s*[:=]\s*["']?bearer\s+)[^\s"',;}{]+/gi,
+      '$1[REDACTED]',
+    )
+    .replace(/(\bbearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/[A-Za-z0-9+/]{64,}={0,2}/g, '[REDACTED_BASE64]');
+
   for (const secret of sensitiveValues) {
-    if (secret && secret.length >= 4) {
-      cleaned = cleaned.split(secret).join('[REDACTED]');
+    if (!secret || secret.length < 4) {
+      continue;
+    }
+
+    const normalized = secret.replace(/[\r\n]+/g, ' ').trim();
+    const jsonEscaped = JSON.stringify(secret).slice(1, -1);
+
+    cleaned = redactExact(cleaned, secret);
+    cleaned = redactExact(cleaned, normalized);
+    cleaned = redactExact(cleaned, jsonEscaped);
+
+    if (secret.length >= MIN_FRAGMENT_REDACT_LEN) {
+      const lines = secret.split(/[\r\n]+/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (line.length < MIN_FRAGMENT_REDACT_LEN) {
+          continue;
+        }
+        cleaned = redactExact(cleaned, line);
+        cleaned = redactExact(cleaned, JSON.stringify(line).slice(1, -1));
+        if (line.length <= MAX_LINE_SCAN_LENGTH) {
+          cleaned = redactSubstringFragments(cleaned, line);
+        } else {
+          // For oversized inputs (e.g. large base64 images), redact leading prefix if echoed
+          cleaned = redactSubstringFragments(cleaned, line.slice(0, 256));
+        }
+      }
+
+      if (normalized.length >= MIN_FRAGMENT_REDACT_LEN && normalized.length <= MAX_LINE_SCAN_LENGTH) {
+        cleaned = redactSubstringFragments(cleaned, normalized);
+      }
+      if (jsonEscaped.length >= MIN_FRAGMENT_REDACT_LEN && jsonEscaped.length <= MAX_LINE_SCAN_LENGTH) {
+        cleaned = redactSubstringFragments(cleaned, jsonEscaped);
+      }
     }
   }
-
-  cleaned = cleaned
-    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
-    .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]')
-    .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, '[REDACTED_IMAGE]');
 
   if (!cleaned) {
     return 'Unknown extraction error';

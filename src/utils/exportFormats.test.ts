@@ -1,10 +1,12 @@
 import { strFromU8, unzipSync } from 'fflate';
 import { describe, expect, it, vi } from 'vitest';
+import { serializeFaidaToMarkdown } from '../../api/_lib/markdown';
 import type { Faida } from '../types/faida';
 import {
   buildAnkiTsv,
   buildObsidianZipBlob,
   buildUniqueMarkdownFilenames,
+  DOWNLOAD_REVOKE_DELAY_MS,
   downloadBlob,
   faidaToObsidianMarkdown,
   formatFaidaPlainText,
@@ -39,9 +41,10 @@ const MINIMAL_FAIDA: Faida = {
 };
 
 describe('src/utils/exportFormats', () => {
-  it('serializes Obsidian Markdown identically to server format with full tashkeel, YAML escaping, and comment block', () => {
+  it('serializes Obsidian Markdown identically to api/_lib/markdown.ts with full tashkeel, YAML escaping, and comment block', () => {
     const clientMd = faidaToObsidianMarkdown(FULL_FAIDA);
 
+    expect(clientMd).toBe(serializeFaidaToMarkdown(FULL_FAIDA));
     expect(clientMd).toBe(
       [
         '---',
@@ -69,11 +72,26 @@ describe('src/utils/exportFormats', () => {
     );
 
     const minimalMd = faidaToObsidianMarkdown(MINIMAL_FAIDA);
+    expect(minimalMd).toBe(serializeFaidaToMarkdown(MINIMAL_FAIDA));
     expect(minimalMd).toContain('tags: []');
     expect(minimalMd).toContain('favorite: false');
     expect(minimalMd).not.toContain('book:');
     expect(minimalMd).not.toContain('<!-- comment -->');
     expect(minimalMd.endsWith('العِلمُ بالتَّعلُّمِ.\n')).toBe(true);
+
+    const specialCharsFaida: Faida = {
+      ...FULL_FAIDA,
+      id: 'f_20261231_esc1',
+      title: 'عنوان مع \\ شرطة\tو"اقتباس"\nوسطر',
+      book: '  كتاب "الأصول"  ',
+      author: '  المؤلف\\المحقق  ',
+      sourceRef: '  ج ١\tص ٢  ',
+      comment: '  تعليق مع سطرين\nالسطر الثاني  ',
+      tags: ['وسم "خاص"', 'وسم\\ثانٍ'],
+    };
+    expect(faidaToObsidianMarkdown(specialCharsFaida)).toBe(
+      serializeFaidaToMarkdown(specialCharsFaida),
+    );
   });
 
   it('sanitizes unsafe filenames, preserves diacritic clusters, avoids reserved names, and deduplicates duplicates', () => {
@@ -127,12 +145,12 @@ describe('src/utils/exportFormats', () => {
     expect(mdContents).toContain(faidaToObsidianMarkdown(MINIMAL_FAIDA));
   });
 
-  it('builds UTF-8 BOM Anki TSV with <br> line breaks, source line, underscored tags, and safe tab/newline escaping', () => {
+  it('builds UTF-8 BOM Anki TSV with Anki directives, quote/HTML escaping, <br> line breaks, source line, and underscored tags', () => {
     const trickyFaida: Faida = {
       ...FULL_FAIDA,
-      title: 'عنوان\tيحتوي\nعلى <رموز> & تبويب',
-      content: 'السطر الأول\tمع تبويب\nالسطر الثاني <مثال>',
-      comment: 'تعليق\tمفيد\nسطر ثانٍ',
+      title: 'عنوان\t"مقتبس"\nمع <رموز> & تبويب',
+      content: 'السطر الأول\t"مع اقتباس"\nالسطر الثاني <مثال>',
+      comment: 'تعليق\t"مفيد"\nسطر ثانٍ',
       tags: ['#الإعراب التقديري', 'نحو', 'وسم\tمتعدد   المسافات'],
     };
 
@@ -140,33 +158,42 @@ describe('src/utils/exportFormats', () => {
     expect(tsv.startsWith('\uFEFF')).toBe(true);
 
     const lines = tsv.slice(1).split('\n');
-    expect(lines).toHaveLength(2);
+    expect(lines).toHaveLength(5);
+    expect(lines[0]).toBe('#separator:tab');
+    expect(lines[1]).toBe('#html:true');
+    expect(lines[2]).toBe('#tags column:3');
 
-    const row1Cols = lines[0]!.split('\t');
+    const row1Cols = lines[3]!.split('\t');
     expect(row1Cols).toHaveLength(3);
     const [front1, back1, tags1] = row1Cols;
 
     expect(front1).toBe(
-      'عنوان يحتوي على &lt;رموز&gt; &amp; تبويب (متممة الآجرومية)',
+      'عنوان &quot;مقتبس&quot; مع &lt;رموز&gt; &amp; تبويب (متممة الآجرومية)',
     );
-    expect(back1).toContain('السطر الأول مع تبويب<br>السطر الثاني &lt;مثال&gt;');
-    expect(back1).toContain('<strong>تعليقي:</strong><br>تعليق مفيد<br>سطر ثانٍ');
+    expect(back1).toContain(
+      'السطر الأول &quot;مع اقتباس&quot;<br>السطر الثاني &lt;مثال&gt;',
+    );
+    expect(back1).toContain(
+      '<strong>تعليقي:</strong><br>تعليق &quot;مفيد&quot;<br>سطر ثانٍ',
+    );
     expect(back1).toContain(
       '<small>متممة الآجرومية — شمس الدين الحطّاب — باب: الإعراب، ص ١٩</small>',
     );
     expect(back1).not.toContain('\t');
     expect(back1).not.toContain('\n');
+    expect(front1).not.toContain('"');
+    expect(back1).not.toContain('"');
 
     expect(tags1).toBe('نحو الإعراب_التقديري وسم_متعدد_المسافات');
 
-    const row2Cols = lines[1]!.split('\t');
+    const row2Cols = lines[4]!.split('\t');
     expect(row2Cols).toHaveLength(3);
     expect(row2Cols[0]).toBe('فائدة موجزة');
     expect(row2Cols[1]).toBe('العِلمُ بالتَّعلُّمِ.');
     expect(row2Cols[2]).toBe('متفرقات');
   });
 
-  it('formats plain Arabic text cleanly and revokes object URL after downloadBlob', async () => {
+  it('formats plain Arabic text cleanly and revokes object URL after 30s delay in downloadBlob', () => {
     const plain = formatFaidaPlainText(FULL_FAIDA);
     expect(plain).toContain(FULL_FAIDA.title);
     expect(plain).toContain(FULL_FAIDA.content);
@@ -190,14 +217,20 @@ describe('src/utils/exportFormats', () => {
       .spyOn(HTMLAnchorElement.prototype, 'click')
       .mockImplementation(() => {});
 
+    vi.useFakeTimers();
     try {
+      expect(DOWNLOAD_REVOKE_DELAY_MS).toBe(30_000);
       downloadBlob(new Blob(['test'], { type: 'text/plain' }), 'sample.txt');
       expect(createObjectURL).toHaveBeenCalledTimes(1);
       expect(clickSpy).toHaveBeenCalledTimes(1);
 
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      vi.advanceTimersByTime(DOWNLOAD_REVOKE_DELAY_MS - 1);
+      expect(revokeObjectURL).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1);
       expect(revokeObjectURL).toHaveBeenCalledWith('blob:export-test-1');
     } finally {
+      vi.useRealTimers();
       clickSpy.mockRestore();
     }
   });

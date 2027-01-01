@@ -78,7 +78,7 @@ function ExportFaidaDialog({
   const [includeComment, setIncludeComment] = useState<boolean>(hasComment);
   const [retryToken, setRetryToken] = useState<number>(0);
 
-  const currentRenderKey = `${faida.id}|${cardStyle}|${hasComment && includeComment ? '1' : '0'}|${retryToken}`;
+  const currentRenderKey = `${faida.id}|${faida.updatedAt}|${cardStyle}|${hasComment && includeComment ? '1' : '0'}|${retryToken}`;
 
   const [previewState, setPreviewState] = useState<{
     completedKey: string | null;
@@ -98,6 +98,7 @@ function ExportFaidaDialog({
   const [actionError, setActionError] = useState<string | null>(null);
 
   const activePreviewUrlRef = useRef<string | null>(null);
+  const pendingRevokesRef = useRef<Map<string, number>>(new Map());
   const renderRequestIdRef = useRef<number>(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -128,7 +129,15 @@ function ExportFaidaDialog({
   }, [isSharing, onClose, suspendEscape]);
 
   useEffect(() => {
+    const pendingRevokes = pendingRevokesRef.current;
     return () => {
+      for (const [url, rafId] of pendingRevokes) {
+        if (typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+          window.cancelAnimationFrame(rafId);
+        }
+        URL.revokeObjectURL(url);
+      }
+      pendingRevokes.clear();
       if (activePreviewUrlRef.current) {
         URL.revokeObjectURL(activePreviewUrlRef.current);
         activePreviewUrlRef.current = null;
@@ -143,6 +152,18 @@ function ExportFaidaDialog({
     const requestId = renderRequestIdRef.current + 1;
     renderRequestIdRef.current = requestId;
     let cancelled = false;
+
+    const scheduleRevokeUrl = (url: string) => {
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        const rafId = window.requestAnimationFrame(() => {
+          pendingRevokesRef.current.delete(url);
+          URL.revokeObjectURL(url);
+        });
+        pendingRevokesRef.current.set(url, rafId);
+      } else {
+        URL.revokeObjectURL(url);
+      }
+    };
 
     const generatePreview = async () => {
       let canvas: HTMLCanvasElement | null = null;
@@ -172,7 +193,7 @@ function ExportFaidaDialog({
           error: null,
         });
         if (previousUrl) {
-          URL.revokeObjectURL(previousUrl);
+          scheduleRevokeUrl(previousUrl);
         }
       } catch (err) {
         if (cancelled || renderRequestIdRef.current !== requestId) {
@@ -182,11 +203,17 @@ function ExportFaidaDialog({
           err instanceof Error && err.message
             ? err.message
             : 'تعذّر إنشاء معاينة بطاقة الصورة';
-        setPreviewState((prev) => ({
-          ...prev,
+        const previousUrl = activePreviewUrlRef.current;
+        activePreviewUrlRef.current = null;
+        if (previousUrl) {
+          URL.revokeObjectURL(previousUrl);
+        }
+        setPreviewState({
           completedKey: currentRenderKey,
+          url: null,
+          blob: null,
           error: message,
-        }));
+        });
       } finally {
         if (canvas) {
           canvas.width = 0;
@@ -486,7 +513,7 @@ function ExportFaidaDialog({
               <button
                 type="button"
                 onClick={handleSavePng}
-                disabled={isRendering || !previewBlob}
+                disabled={isRendering || Boolean(renderError) || !previewBlob}
                 className="inline-flex items-center justify-center gap-2 rounded-2xl bg-accent px-4 py-3 text-sm font-semibold text-accent-ink transition-colors hover:bg-accent-hover disabled:opacity-55"
               >
                 <Download className="h-4 w-4" aria-hidden="true" />
@@ -497,7 +524,7 @@ function ExportFaidaDialog({
                 <button
                   type="button"
                   onClick={() => void handleSharePng()}
-                  disabled={isRendering || !previewBlob || isSharing}
+                  disabled={isRendering || Boolean(renderError) || !previewBlob || isSharing}
                   className="inline-flex items-center justify-center gap-2 rounded-2xl border border-accent/35 bg-accent-soft px-4 py-3 text-sm font-semibold text-accent transition-colors hover:bg-accent hover:text-accent-ink disabled:opacity-55"
                 >
                   <Share2 className="h-4 w-4" aria-hidden="true" />

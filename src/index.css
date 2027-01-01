@@ -289,9 +289,7 @@
   }
 
   .print-faida-list {
-    display: flex;
-    flex-direction: column;
-    gap: 1.25rem;
+    display: block;
   }
 
   .print-faida-card {
@@ -301,6 +299,10 @@
     border-radius: 14px;
     padding: 1.15rem 1.35rem;
     background: #ffffff;
+  }
+
+  .print-faida-card + .print-faida-card {
+    margin-block-start: 1.25rem;
   }
 
   .print-faida-top {
@@ -320,6 +322,8 @@
     font-weight: 600;
     padding-block: 0.15rem;
     padding-inline: 0.65rem;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
 
   .print-faida-date {
@@ -348,6 +352,8 @@
     border-radius: 8px;
     padding-block: 0.65rem;
     padding-inline: 0.9rem;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
 
   .print-faida-comment-label {
@@ -392,5 +398,7 @@
     border-radius: 9999px;
     padding-block: 0.1rem;
     padding-inline: 0.5rem;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
 }

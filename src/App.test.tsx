@@ -1533,16 +1533,235 @@ describe('كُنّاشة الفوائد — App Integration', () => {
       expect(bookIndex).toHaveLength(2);
       expect(bookIndex.every((item) => item.book === 'جامع العلوم والحكم')).toBe(true);
 
-      // Print book collection
+      // Print book collection — verify author subtitle is shown without duplicating brand name
       await user.click(
         within(bookBulkDialog).getByRole('button', { name: /طباعة \/ حفظ PDF/ }),
       );
+      const printSection = screen.getByRole('region', { name: 'نسخة الطباعة' });
+      expect(within(printSection).getByText(/ابن رجب الحنبلي · فائدتان/)).toBeInTheDocument();
       await waitFor(() => {
         expect(printSpy).toHaveBeenCalledTimes(1);
       });
       window.dispatchEvent(new Event('afterprint'));
+      await waitFor(() => {
+        expect(
+          screen.queryByRole('region', { name: 'نسخة الطباعة' }),
+        ).not.toBeInTheDocument();
+      });
     } finally {
       anchorClickSpy.mockRestore();
+    }
+  });
+
+  it('clears stale PNG blob/URL and disables Save PNG when a style switch fails to render', async () => {
+    const user = userEvent.setup();
+    let urlCounter = 0;
+    const revokedUrls: string[] = [];
+    let shouldFailNextBlob = false;
+
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(() => {
+        urlCounter += 1;
+        return `blob:export-err-${urlCounter}`;
+      }),
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn((url: string) => {
+        revokedUrls.push(url);
+      }),
+    });
+
+    const originalCreateElement = document.createElement.bind(document);
+    const createElementSpy = vi
+      .spyOn(document, 'createElement')
+      .mockImplementation((tagName: string) => {
+        if (tagName.toLowerCase() !== 'canvas') {
+          return originalCreateElement(tagName);
+        }
+        const ctx = {
+          font: '',
+          fillStyle: '',
+          strokeStyle: '',
+          lineWidth: 1,
+          lineCap: 'butt',
+          direction: 'ltr',
+          textAlign: 'start',
+          textBaseline: 'alphabetic',
+          measureText: vi.fn((text: string) => ({ width: text.length * 16 })),
+          fillRect: vi.fn(),
+          fillText: vi.fn(),
+          beginPath: vi.fn(),
+          moveTo: vi.fn(),
+          lineTo: vi.fn(),
+          arcTo: vi.fn(),
+          closePath: vi.fn(),
+          fill: vi.fn(),
+          stroke: vi.fn(),
+          save: vi.fn(),
+          restore: vi.fn(),
+        };
+        return {
+          width: 0,
+          height: 0,
+          getContext: vi.fn(() => ctx),
+          toBlob: vi.fn((cb: BlobCallback) => {
+            cb(shouldFailNextBlob ? null : new Blob(['png-ok'], { type: 'image/png' }));
+          }),
+        } as unknown as HTMLCanvasElement;
+      });
+
+    try {
+      await renderLoadedApp();
+
+      await user.click(
+        screen.getByRole('button', {
+          name: /ضابِطُ الإعرابِ التقديريِّ في الأسماءِ والأفعالِ/,
+        }),
+      );
+      await user.click(screen.getByRole('button', { name: 'مشاركة / تصدير' }));
+
+      const exportDialog = screen.getByRole('dialog', { name: 'مشاركة وتصدير الفائدة' });
+      const firstImg = await within(exportDialog).findByAltText(
+        /معاينة بطاقة: ضابِطُ الإعرابِ التقديريِّ/,
+      );
+      const firstUrl = firstImg.getAttribute('src');
+      expect(firstUrl).toBe('blob:export-err-1');
+      expect(within(exportDialog).getByRole('button', { name: 'حفظ الصورة' })).toBeEnabled();
+
+      // Cause next style render to fail -> old URL must be revoked, preview removed, and Save PNG disabled
+      shouldFailNextBlob = true;
+      await user.click(within(exportDialog).getByRole('button', { name: 'ليلي هادئ' }));
+
+      expect(
+        await within(exportDialog).findByText(/تعذّر تحويل البطاقة إلى صورة PNG/),
+      ).toBeInTheDocument();
+      expect(revokedUrls).toContain(firstUrl);
+      expect(
+        within(exportDialog).queryByAltText(/معاينة بطاقة:/),
+      ).not.toBeInTheDocument();
+      expect(within(exportDialog).getByRole('button', { name: 'حفظ الصورة' })).toBeDisabled();
+    } finally {
+      createElementSpy.mockRestore();
+    }
+  });
+
+  it('applies print:hidden only during active print jobs, waits for fonts.ready, and cleans up via matchMedia/focus without premature unmount', async () => {
+    const user = userEvent.setup();
+    const printSpy = vi.fn();
+    Object.defineProperty(window, 'print', {
+      configurable: true,
+      writable: true,
+      value: printSpy,
+    });
+
+    const mediaListeners = new Set<(event: MediaQueryListEvent) => void>();
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(
+          (eventName: string, cb: (event: MediaQueryListEvent) => void) => {
+            if (query === 'print' && eventName === 'change') {
+              mediaListeners.add(cb);
+            }
+          },
+        ),
+        removeEventListener: vi.fn(
+          (eventName: string, cb: (event: MediaQueryListEvent) => void) => {
+            if (query === 'print' && eventName === 'change') {
+              mediaListeners.delete(cb);
+            }
+          },
+        ),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+
+    const fontsDeferred: { resolve: (() => void) | null } = { resolve: null };
+    const fontsReadyPromise = new Promise<void>((resolve) => {
+      fontsDeferred.resolve = resolve;
+    });
+    const originalFonts = Object.getOwnPropertyDescriptor(document, 'fonts');
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: { ready: fontsReadyPromise },
+    });
+
+    try {
+      const { container } = await renderLoadedApp();
+
+      // Without an active print job, app shell must NOT have print:hidden (manual Ctrl+P stays usable)
+      const appShell = container.firstElementChild;
+      expect(appShell).not.toHaveClass('print:hidden');
+
+      // Open Library -> BulkExportSheet -> Print
+      const nav = screen.getByRole('navigation', { name: 'التنقل الرئيسي' });
+      await user.click(within(nav).getByRole('button', { name: 'المكتبة' }));
+      await user.click(screen.getByRole('button', { name: 'تصدير الفوائد المعروضة' }));
+      const bulkDialog = screen.getByRole('dialog', { name: 'تصدير الفوائد' });
+      await user.click(
+        within(bulkDialog).getByRole('button', { name: /طباعة \/ حفظ PDF/ }),
+      );
+
+      // App shell gets print:hidden and PrintView mounts, but window.print waits for document.fonts.ready
+      expect(appShell).toHaveClass('print:hidden');
+      expect(screen.getByRole('region', { name: 'نسخة الطباعة' })).toBeInTheDocument();
+      expect(printSpy).not.toHaveBeenCalled();
+
+      fontsDeferred.resolve?.();
+      await waitFor(() => {
+        expect(printSpy).toHaveBeenCalledTimes(1);
+      });
+
+      // matchMedia('print') change to matches=false cleanly clears PrintView and restores appShell
+      for (const listener of [...mediaListeners]) {
+        listener({ matches: false, media: 'print' } as MediaQueryListEvent);
+      }
+
+      await waitFor(() => {
+        expect(
+          screen.queryByRole('region', { name: 'نسخة الطباعة' }),
+        ).not.toBeInTheDocument();
+      });
+      expect(appShell).not.toHaveClass('print:hidden');
+
+      // Trigger print a second time and verify focus fallback cleans up after returning focus
+      await user.click(
+        within(bulkDialog).getByRole('button', { name: /طباعة \/ حفظ PDF/ }),
+      );
+      await waitFor(() => {
+        expect(printSpy).toHaveBeenCalledTimes(2);
+      });
+      window.dispatchEvent(new Event('focus'));
+      await waitFor(
+        () => {
+          expect(
+            screen.queryByRole('region', { name: 'نسخة الطباعة' }),
+          ).not.toBeInTheDocument();
+        },
+        { timeout: 1_500 },
+      );
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: originalMatchMedia,
+      });
+      if (originalFonts) {
+        Object.defineProperty(document, 'fonts', originalFonts);
+      } else {
+        delete (document as unknown as Record<string, unknown>).fonts;
+      }
     }
   });
 });

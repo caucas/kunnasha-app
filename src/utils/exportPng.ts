@@ -496,6 +496,8 @@ export async function renderFaidaCardToCanvas(
     throw new Error('المتصفح لا يدعم إنشاء بطاقة الصورة حالياً');
   }
 
+  ctx.direction = 'rtl';
+
   const outerMargin = 42;
   const innerMargin = 58;
   const horizontalPad = 100;
@@ -520,6 +522,7 @@ export async function renderFaidaCardToCanvas(
   const sourceBookFont = `600 25px ${UI_FONT_FAMILY}`;
   const sourceSubFont = `400 22px ${UI_FONT_FAMILY}`;
   const brandFont = `700 29px ${BOOK_FONT_FAMILY}`;
+  const brandLabel = 'كُنّاشة الفوائد';
 
   // Pass 1: Measure layout blocks
   ctx.font = titleFont;
@@ -555,9 +558,11 @@ export async function renderFaidaCardToCanvas(
     );
   }
 
-  // Footer source measurement (reserve space on the left for brand signature)
-  const brandReserveWidth = 240;
-  const sourceMaxWidth = contentWidth - brandReserveWidth;
+  // Footer source measurement (reserve dynamic space on the left for brand signature)
+  ctx.font = brandFont;
+  const measuredBrandWidth = measureTextWidth(ctx, brandLabel);
+  const brandReserveWidth = Math.max(240, Math.ceil(measuredBrandWidth) + 48);
+  const sourceMaxWidth = Math.max(200, contentWidth - brandReserveWidth);
   const bookText = faida.book?.trim() ?? '';
   const secondaryMetaText = [faida.author?.trim(), faida.sourceRef?.trim()]
     .filter(Boolean)
@@ -813,7 +818,6 @@ export async function renderFaidaCardToCanvas(
   }
 
   // Brand signature on RTL end (left side), rendered with right-aligned anchor to keep RTL alignment
-  const brandLabel = 'كُنّاشة الفوائد';
   ctx.font = brandFont;
   const brandWidth = measureTextWidth(ctx, brandLabel);
   const brandBaselineY = footerStartY + 32 + Math.max(28, Math.round(sourceHeight * 0.56));

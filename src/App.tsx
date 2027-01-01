@@ -218,7 +218,7 @@ export function App({ referenceDate }: AppProps) {
 
   return (
     <>
-      <div className="min-h-dvh bg-paper text-ink print:hidden">
+      <div className={`min-h-dvh bg-paper text-ink ${printJob ? 'print:hidden' : ''}`}>
         <Header
           isDark={isDark}
           onToggleTheme={toggleTheme}

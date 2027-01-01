@@ -50,6 +50,7 @@ export function BooksScreen({
             onClick={() =>
               onOpenBulkExport({
                 scopeLabel: activeBook.book,
+                subtitle: activeBook.author,
                 filenameBase: activeBook.book,
                 fawaid: activeBook.fawaid,
               })

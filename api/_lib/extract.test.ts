@@ -7,6 +7,7 @@ import {
   MAX_EXTRACT_TEXT_LENGTH,
   MAX_IMAGE_BASE64_BYTES,
   sanitizeExtractResponse,
+  sanitizeLogMessage,
   validateExtractRequest,
   type GeminiClientLike,
   type GeminiGenerateContentParams,
@@ -467,6 +468,109 @@ describe('api/_lib/extract — Gemini structured extraction & sanitization', () 
         code: 'INVALID_DRAFTS_FIELD',
       });
       expect(JSON.stringify(schemaLog)).not.toContain(userSecretText);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('redacts multiline user text, JSON-escaped newlines, >=24-char fragments, raw base64 snippets, and auth headers', async () => {
+    const multilineText =
+      'السطر الأول السري جداً من دفتر الطالب الشخصي الخاص\nالسطر الثاني يحتوي على ملاحظات خاصة لا يجوز تسريبها';
+    const rawBase64Full = Buffer.from('kunnasha-page-photo-binary-payload-'.repeat(12)).toString(
+      'base64',
+    );
+    const truncatedRawBase64 = rawBase64Full.slice(12, 108); // 96 chars, no data: prefix
+
+    // 1. Multiline text echoed verbatim (newlines collapsed in cleaned message)
+    const multilineRedacted = sanitizeLogMessage(
+      `Upstream failed while processing:\n${multilineText}`,
+      [multilineText],
+    );
+    expect(multilineRedacted).not.toContain('السطر الأول السري');
+    expect(multilineRedacted).not.toContain('السطر الثاني يحتوي');
+    expect(multilineRedacted).toContain('[REDACTED]');
+
+    // 2. JSON-escaped newline form (`\\n`) echoed inside serialized JSON API error
+    const jsonEscapedEcho = `{"error":{"message":"Invalid prompt: ${multilineText.replace(/\n/g, '\\n')}"}}`;
+    const jsonRedacted = sanitizeLogMessage(jsonEscapedEcho, [multilineText]);
+    expect(jsonRedacted).not.toContain('السطر الأول السري');
+    expect(jsonRedacted).not.toContain('السطر الثاني يحتوي');
+    expect(jsonRedacted).toContain('[REDACTED]');
+
+    // 3. Partial >=24-char fragment quoted from one line of user text
+    const partialFragment = 'السطر الأول السري جداً من دفتر الطالب';
+    const fragmentRedacted = sanitizeLogMessage(
+      `Rejected snippet: "${partialFragment}" due to policy`,
+      [multilineText],
+    );
+    expect(fragmentRedacted).not.toContain('السطر الأول السري');
+    expect(fragmentRedacted).toContain('[REDACTED]');
+
+    // 4. Truncated raw base64 snippet without data:image/... prefix
+    const rawBase64Redacted = sanitizeLogMessage(
+      `Invalid inlineData payload near ${truncatedRawBase64} at offset 0`,
+      [rawBase64Full],
+    );
+    expect(rawBase64Redacted).not.toContain(truncatedRawBase64.slice(0, 20));
+    expect(rawBase64Redacted).toContain('[REDACTED_BASE64]');
+
+    // Also redacted even when not passed in sensitiveValues
+    const standaloneBase64Redacted = sanitizeLogMessage(
+      `Payload rejected: ${truncatedRawBase64}`,
+    );
+    expect(standaloneBase64Redacted).not.toContain(truncatedRawBase64.slice(0, 20));
+    expect(standaloneBase64Redacted).toContain('[REDACTED_BASE64]');
+
+    // 5. x-goog-api-key and Authorization: Bearer headers
+    const headersRedacted = sanitizeLogMessage(
+      'HTTP 401 failed with x-goog-api-key: custom-non-aiza-secret-999 and Authorization: Bearer ya29.super-secret-oauth-token',
+    );
+    expect(headersRedacted).not.toContain('custom-non-aiza-secret-999');
+    expect(headersRedacted).not.toContain('ya29.super-secret-oauth-token');
+    expect(headersRedacted).toContain('x-goog-api-key: [REDACTED]');
+    expect(headersRedacted).toContain('Authorization: Bearer [REDACTED]');
+
+    // 6. End-to-end extractFawaid failure with multiline text & truncated raw base64 never leaks to console.error
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const textReq = validateExtractRequest({ mode: 'text', text: multilineText });
+      const { client: multilineClient } = createMockGeminiClient(async () => {
+        throw Object.assign(
+          new Error(
+            `Upstream rejected x-goog-api-key: hidden-header-key-123 for:\n${multilineText}`,
+          ),
+          { status: 400, code: 'INVALID_ARGUMENT' },
+        );
+      });
+      await expect(
+        extractFawaid(textReq, { client: multilineClient }),
+      ).rejects.toMatchObject({ status: 502 });
+
+      const textLogStr = JSON.stringify(errorSpy.mock.calls[0]?.[0]);
+      expect(textLogStr).not.toContain('السطر الأول السري');
+      expect(textLogStr).not.toContain('السطر الثاني يحتوي');
+      expect(textLogStr).not.toContain('hidden-header-key-123');
+
+      const imgReq = validateExtractRequest({
+        mode: 'image',
+        mimeType: 'image/jpeg',
+        imageBase64: rawBase64Full,
+      });
+      const { client: imgClient } = createMockGeminiClient(async () => {
+        throw Object.assign(
+          new Error(
+            `Authorization: Bearer secret-bearer-987654321 invalid image ${truncatedRawBase64}`,
+          ),
+          { status: 400, code: 'INVALID_ARGUMENT' },
+        );
+      });
+      await expect(
+        extractFawaid(imgReq, { client: imgClient }),
+      ).rejects.toMatchObject({ status: 502 });
+
+      const imgLogStr = JSON.stringify(errorSpy.mock.calls[1]?.[0]);
+      expect(imgLogStr).not.toContain(truncatedRawBase64.slice(0, 20));
+      expect(imgLogStr).not.toContain('secret-bearer-987654321');
     } finally {
       errorSpy.mockRestore();
     }

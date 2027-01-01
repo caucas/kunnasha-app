@@ -173,7 +173,8 @@ function escapeHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
 function sanitizeTsvSingleLine(value: string): string {
@@ -203,6 +204,14 @@ export function buildFaidaSourceLine(faida: Faida): string {
     .filter((segment): segment is string => Boolean(segment))
     .join(' — ');
 }
+
+const ANKI_TSV_HEADERS = [
+  '#separator:tab',
+  '#html:true',
+  '#tags column:3',
+] as const;
+
+export const DOWNLOAD_REVOKE_DELAY_MS = 30_000;
 
 export function buildAnkiTsv(fawaid: readonly Faida[]): string {
   const rows: string[] = [];
@@ -242,7 +251,7 @@ export function buildAnkiTsv(fawaid: readonly Faida[]): string {
     rows.push(`${front}\t${back}\t${normalizedTags.join(' ')}`);
   }
 
-  return `${UTF8_BOM}${rows.join('\n')}`;
+  return `${UTF8_BOM}${[...ANKI_TSV_HEADERS, ...rows].join('\n')}`;
 }
 
 export function buildAnkiTsvBlob(fawaid: readonly Faida[]): Blob {
@@ -281,7 +290,7 @@ export function downloadBlob(blob: Blob, filename: string): void {
     anchor.remove();
     setTimeout(() => {
       URL.revokeObjectURL(url);
-    }, 0);
+    }, DOWNLOAD_REVOKE_DELAY_MS);
   }
 }
 

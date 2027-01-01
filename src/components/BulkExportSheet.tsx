@@ -20,6 +20,7 @@ import { formatFaidaCount } from '../utils/formatters';
 
 export interface BulkExportTarget {
   scopeLabel: string;
+  subtitle?: string;
   filenameBase: string;
   fawaid: readonly Faida[];
 }
@@ -107,7 +108,7 @@ function BulkExportDialog({
       return;
     }
     setError(null);
-    onPrint(target.fawaid, target.scopeLabel, 'كُنّاشة الفوائد');
+    onPrint(target.fawaid, target.scopeLabel, target.subtitle);
   };
 
   return (

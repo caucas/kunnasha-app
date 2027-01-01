@@ -15,7 +15,8 @@ interface PrintViewProps {
   onComplete: () => void;
 }
 
-const MOBILE_PRINT_CLEANUP_FALLBACK_MS = 3_000;
+const FONTS_READY_TIMEOUT_MS = 1_500;
+const POST_FOCUS_CLEANUP_DELAY_MS = 400;
 
 export function PrintView({ job, onComplete }: PrintViewProps) {
   const onCompleteRef = useRef(onComplete);
@@ -30,29 +31,83 @@ export function PrintView({ job, onComplete }: PrintViewProps) {
     }
 
     let finished = false;
-    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    let printTriggered = false;
     let printFrameId: number | undefined;
     let printDelayTimer: ReturnType<typeof setTimeout> | undefined;
+    let postFocusTimer: ReturnType<typeof setTimeout> | undefined;
+    let fontsTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const finish = () => {
+    const printMediaQuery =
+      typeof window.matchMedia === 'function' ? window.matchMedia('print') : null;
+
+    const clearPostFocusTimer = () => {
+      if (postFocusTimer !== undefined) {
+        clearTimeout(postFocusTimer);
+        postFocusTimer = undefined;
+      }
+    };
+
+    const detachListeners = () => {
+      window.removeEventListener('afterprint', finish);
+      window.removeEventListener('focus', schedulePostFocusCleanup);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (printMediaQuery) {
+        if (typeof printMediaQuery.removeEventListener === 'function') {
+          printMediaQuery.removeEventListener('change', handlePrintMediaChange);
+        } else if (typeof printMediaQuery.removeListener === 'function') {
+          printMediaQuery.removeListener(handlePrintMediaChange);
+        }
+      }
+    };
+
+    function finish() {
       if (finished) {
         return;
       }
       finished = true;
-      window.removeEventListener('afterprint', finish);
-      if (fallbackTimer !== undefined) {
-        clearTimeout(fallbackTimer);
-      }
+      clearPostFocusTimer();
+      detachListeners();
       onCompleteRef.current();
-    };
+    }
 
-    window.addEventListener('afterprint', finish);
+    function handlePrintMediaChange(event: MediaQueryListEvent) {
+      if (printTriggered && !event.matches) {
+        finish();
+      }
+    }
+
+    function schedulePostFocusCleanup() {
+      if (finished || !printTriggered) {
+        return;
+      }
+      clearPostFocusTimer();
+      postFocusTimer = setTimeout(finish, POST_FOCUS_CLEANUP_DELAY_MS);
+    }
+
+    function handleVisibilityChange() {
+      if (document.visibilityState === 'visible') {
+        schedulePostFocusCleanup();
+      } else {
+        clearPostFocusTimer();
+      }
+    }
 
     const triggerPrint = () => {
       if (finished) {
         return;
       }
-      fallbackTimer = setTimeout(finish, MOBILE_PRINT_CLEANUP_FALLBACK_MS);
+      printTriggered = true;
+      window.addEventListener('afterprint', finish);
+      window.addEventListener('focus', schedulePostFocusCleanup);
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+      if (printMediaQuery) {
+        if (typeof printMediaQuery.addEventListener === 'function') {
+          printMediaQuery.addEventListener('change', handlePrintMediaChange);
+        } else if (typeof printMediaQuery.addListener === 'function') {
+          printMediaQuery.addListener(handlePrintMediaChange);
+        }
+      }
+
       try {
         if (typeof window.print === 'function') {
           window.print();
@@ -64,25 +119,63 @@ export function PrintView({ job, onComplete }: PrintViewProps) {
       }
     };
 
-    if (typeof window.requestAnimationFrame === 'function') {
-      printFrameId = window.requestAnimationFrame(() => {
+    const schedulePrintAfterPaint = () => {
+      if (finished) {
+        return;
+      }
+      if (typeof window.requestAnimationFrame === 'function') {
+        printFrameId = window.requestAnimationFrame(() => {
+          printDelayTimer = setTimeout(triggerPrint, 20);
+        });
+      } else {
         printDelayTimer = setTimeout(triggerPrint, 20);
+      }
+    };
+
+    const waitForFonts = (): Promise<void> => {
+      if (
+        typeof document === 'undefined' ||
+        !('fonts' in document) ||
+        !document.fonts?.ready
+      ) {
+        return Promise.resolve();
+      }
+
+      return new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          if (fontsTimeoutTimer !== undefined) {
+            clearTimeout(fontsTimeoutTimer);
+            fontsTimeoutTimer = undefined;
+          }
+          resolve();
+        };
+
+        fontsTimeoutTimer = setTimeout(done, FONTS_READY_TIMEOUT_MS);
+        document.fonts.ready.then(done, done);
       });
-    } else {
-      printDelayTimer = setTimeout(triggerPrint, 20);
-    }
+    };
+
+    void waitForFonts().then(() => {
+      schedulePrintAfterPaint();
+    });
 
     return () => {
       finished = true;
-      window.removeEventListener('afterprint', finish);
+      detachListeners();
+      clearPostFocusTimer();
       if (printFrameId !== undefined && typeof window.cancelAnimationFrame === 'function') {
         window.cancelAnimationFrame(printFrameId);
       }
       if (printDelayTimer !== undefined) {
         clearTimeout(printDelayTimer);
       }
-      if (fallbackTimer !== undefined) {
-        clearTimeout(fallbackTimer);
+      if (fontsTimeoutTimer !== undefined) {
+        clearTimeout(fontsTimeoutTimer);
       }
     };
   }, [job]);
